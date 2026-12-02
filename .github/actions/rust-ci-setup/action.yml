@@ -89,7 +89,12 @@ runs:
         path: |
           ~/.local/bin/protoc
           ~/.local/include/google/protobuf
-        key: ci-deps-protoc-${{ runner.os }}-${{ steps.ci-deps-cache-version.outputs.cache_version }}
+        key: ci-deps-protoc-${{ runner.os }}-${{ runner.arch }}-${{ steps.ci-deps-cache-version.outputs.cache_version }}
+
+    - name: Add cached protoc to PATH
+      if: ${{ steps.ci-deps-cache.outputs.cache-hit == 'true' }}
+      shell: bash
+      run: echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
     - name: Restore CI deps from local cache (self-hosted)
       if: ${{ inputs.install_ci_deps == 'true' && runner.environment == 'self-hosted' }}

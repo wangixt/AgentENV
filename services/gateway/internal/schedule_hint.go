@@ -2,10 +2,13 @@ package gateway
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
+	"time"
 
 	schedulerv1 "agentenv/services/api/proto"
 )
@@ -39,6 +42,25 @@ func buildScheduleHint(r *http.Request) (*schedulerv1.ScheduleRequestHint, error
 		return &schedulerv1.ScheduleRequestHint{
 			Kind: &schedulerv1.ScheduleRequestHint_NewSandbox{
 				NewSandbox: parseNewSandboxHint(body),
+			},
+		}, nil
+	case "/templates/windows/import":
+		body, err := captureRequestBody(r)
+		if err != nil {
+			return nil, err
+		}
+		var request struct {
+			SourceTemplateID string `json:"sourceTemplateID"`
+		}
+		_ = json.Unmarshal(body, &request)
+		return &schedulerv1.ScheduleRequestHint{
+			Kind: &schedulerv1.ScheduleRequestHint_NewSandbox{
+				NewSandbox: &schedulerv1.NewSandboxHint{
+					TemplateId: request.SourceTemplateID,
+					Runtime: &schedulerv1.RuntimeRequirement{
+						Backend: "stratovirt", Architecture: "aarch64", VirtualizationMode: "kvm", NodeLocal: true,
+					},
+				},
 			},
 		}, nil
 	default:
@@ -134,7 +156,9 @@ func parseNewColdSandboxHint(body []byte) *schedulerv1.NewColdSandboxHint {
 // newSandboxBody mirrors the subset of NewSandbox (src/api/openapi.yml) that is
 // relevant for scheduling.
 type newSandboxBody struct {
-	Metadata map[string]string `json:"metadata"`
+	Metadata     map[string]string `json:"metadata"`
+	TemplateID   string            `json:"templateID"`
+	VolumeMounts []json.RawMessage `json:"volumeMounts"`
 }
 
 // parseNewSandboxHint extracts the structured sandbox hint from the request
@@ -150,5 +174,82 @@ func parseNewSandboxHint(body []byte) *schedulerv1.NewSandboxHint {
 		return hint
 	}
 	hint.Metadata = parsed.Metadata
+	hint.TemplateId = parsed.TemplateID
+	hint.AttachVolumes = len(parsed.VolumeMounts) != 0
 	return hint
+}
+
+func (s *Server) resolveTemplateRuntime(ctx context.Context, hint *schedulerv1.NewSandboxHint) {
+	if hint.GetTemplateId() == "" || hint.GetRuntime() != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	list, err := s.queryOnlyScheduler.ListNodes(ctx, &schedulerv1.ListNodesRequest{})
+	if err != nil {
+		return
+	}
+	nodes := list.GetNodes()
+	results := make(chan *schedulerv1.RuntimeRequirement, len(nodes))
+	for _, node := range nodes {
+		go func() { results <- s.fetchTemplateRuntime(ctx, node, hint.GetTemplateId()) }()
+	}
+	for range nodes {
+		select {
+		case result := <-results:
+			if result != nil {
+				result.RequiresUblk = result.RequiresUblk || hint.GetAttachVolumes()
+				hint.Runtime = result
+				return
+			}
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+func (s *Server) fetchTemplateRuntime(ctx context.Context, node *schedulerv1.Node, templateID string) *schedulerv1.RuntimeRequirement {
+	path := "/templates/" + templateID + "/requirements"
+	escapedPath := "/templates/" + url.PathEscape(templateID) + "/requirements"
+	endpoint, err := joinUpstream(node.GetEndpoint(), path, escapedPath, "")
+	if err != nil {
+		return nil
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil
+	}
+	request.Header.Set(headerAPIKey, string(s.apiKey))
+	// Node endpoints are discovered by the scheduler. Keep the API key on
+	// those endpoints even if an upstream responds with a redirect.
+	client := http.Client{
+		Transport:     s.proxyTransport,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	response, err := client.Do(request)
+	if err != nil {
+		return nil
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return nil
+	}
+	var payload struct {
+		Backend            string `json:"backend"`
+		Architecture       string `json:"architecture"`
+		VirtualizationMode string `json:"virtualizationMode"`
+		FirmwareDigest     string `json:"firmwareDigest"`
+		VmmDigest          string `json:"vmmDigest"`
+		CPUProfile         string `json:"cpuProfile"`
+		NodeLocal          bool   `json:"nodeLocal"`
+		RequiresUblk       bool   `json:"requiresUblk"`
+	}
+	if err := json.NewDecoder(io.LimitReader(response.Body, 8*1024)).Decode(&payload); err != nil || payload.Backend == "" {
+		return nil
+	}
+	return &schedulerv1.RuntimeRequirement{
+		Backend: payload.Backend, Architecture: payload.Architecture, VirtualizationMode: payload.VirtualizationMode,
+		FirmwareDigest: payload.FirmwareDigest, VmmDigest: payload.VmmDigest, CpuProfile: payload.CPUProfile,
+		NodeLocal: payload.NodeLocal, RequiresUblk: payload.RequiresUblk,
+	}
 }

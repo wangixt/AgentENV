@@ -10,6 +10,7 @@ pub struct MachineInfo {
     pub cpu_model_name: String,
     pub cpu_architecture: String,
     pub cpu_config_json: Option<String>,
+    pub stratovirt: Option<crate::proto::scheduler::StratoVirtCapability>,
 }
 
 /// Node-level metrics projected from orchestrator runtime counters and the

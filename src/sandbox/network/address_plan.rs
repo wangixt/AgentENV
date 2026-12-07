@@ -41,6 +41,21 @@ impl NetworkAddressPlan {
         self.host_interaction_cidr
     }
 
+    pub(super) fn with_dhcp_link(self) -> Result<Self> {
+        // DHCP uses a private routed subnet (RFC 3927 reserves 169.254/16
+        // for automatic link-local addressing).
+        let vm_link_cidr = "192.168.255.252/30".parse::<Ipv4Network>()?;
+        if self.host_interaction_cidr.overlaps(vm_link_cidr)
+            || self.veth_cidr.overlaps(vm_link_cidr)
+        {
+            bail!("Windows DHCP link {vm_link_cidr} overlaps an AgentENV host network pool");
+        }
+        Ok(Self {
+            vm_link_cidr,
+            ..self
+        })
+    }
+
     pub(crate) fn vm_ip(&self) -> Ipv4Addr {
         network_ip_at(self.vm_link_cidr, 1).expect("fixed VM link CIDR contains VM IP")
     }

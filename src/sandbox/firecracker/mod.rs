@@ -9,7 +9,7 @@ mod connector;
 mod factory;
 mod instance;
 mod mmds;
-mod overlaybd_snapshot;
+pub(super) mod overlaybd_snapshot;
 mod pool;
 mod process_vm_reader;
 mod resources;

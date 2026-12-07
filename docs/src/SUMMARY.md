@@ -21,6 +21,7 @@
 - [Kubernetes (Multi-Node)](./deployment/kubernetes.md)
 - [Manual Compile (Single Node)](./deployment/manual-compile.md)
 - [PVM Deployment (When KVM Is Unavailable)](./deployment/pvm.md)
+- [Windows VMs with StratoVirt](./deployment/stratovirt-windows.md)
 - [Intel IAA Compression (QPL)](./deployment/qpl.md)
 
 # Use Cases
@@ -84,6 +85,7 @@
 - [System Architecture](./internals/architecture.md)
 - [Sandbox Network Architecture](./internals/networking.md)
 - [Sandbox Internals and Testing](./internals/sandbox-testing.md)
+- [StratoVirt Windows VM Design](./internals/stratovirt-windows-design.md)
 - [Template Builder and Testing](./internals/template-builder-testing.md)
 - [BuildKit Template Builds](./internals/buildkit-template-builds.md)
 - [Persistence Artifact Inventory](./internals/persistence-artifact-inventory.md)

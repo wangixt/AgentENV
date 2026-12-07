@@ -14,7 +14,8 @@ use crate::repository::{Repository, RepositoryError};
 use crate::snapshot::OverlaybdLayerRef;
 
 mod catalog;
-pub use crate::types::VolumeMode;
+mod ntfs;
+pub use crate::types::{VolumeFilesystem, VolumeMode};
 pub use catalog::{VolumeCatalog, VolumeRecordPage};
 
 pub const DEFAULT_VOLUME_SIZE_MB: u64 = 64 * 1024;
@@ -44,6 +45,8 @@ pub struct VolumeRecord {
     pub id: String,
     pub name: String,
     pub mode: VolumeMode,
+    #[serde(default)]
+    pub filesystem: VolumeFilesystem,
     pub size_mb: u64,
     pub status: VolumeStatus,
     pub reserved_by_sandbox_id: Option<String>,
@@ -84,7 +87,11 @@ impl VolumeRecord {
         if self.deleting {
             return Err(format!("volume '{}' is being deleted", self.id));
         }
-        if self.name != next.name || self.mode != next.mode || self.size_mb != next.size_mb {
+        if self.name != next.name
+            || self.mode != next.mode
+            || self.size_mb != next.size_mb
+            || self.filesystem != next.filesystem
+        {
             return Err("volume identity fields cannot be changed".to_owned());
         }
         if self.backing_layers != next.backing_layers && self.status != VolumeStatus::Uploading {
@@ -132,10 +139,16 @@ pub enum VolumeError {
     MultipleSources,
     #[error("volume size must be greater than zero")]
     InvalidSize,
+    #[error("NTFS volume size must be at least 16 MiB and less than 2 TiB")]
+    InvalidNtfsSize,
+    #[error("a read-only NTFS volume requires a Windows-initialized source volume (fromVolume)")]
+    ReadOnlyNtfsSourceRequired,
     #[error("volume size exceeds the configured maximum of {max_size_mb} MiB")]
     SizeLimitExceeded { max_size_mb: u64 },
     #[error("volume child size must match its source size")]
     SizeMismatch,
+    #[error("volume filesystem is incompatible with the source")]
+    FilesystemMismatch,
     #[error("sandbox cannot mount more than {max_count} volumes")]
     TooManyMountedVolumes { max_count: usize },
     #[error("source volume not found: {0}")]
@@ -146,6 +159,10 @@ pub enum VolumeError {
     InvalidPageLimit,
     #[error("volume catalog storage failed: {0}")]
     Storage(String),
+}
+
+fn volume_io(error: std::io::Error) -> VolumeError {
+    VolumeError::Storage(error.to_string())
 }
 
 #[derive(Clone)]
@@ -292,7 +309,31 @@ impl VolumeManager {
             from_volume.map(|reference| (reference, None)),
             source_config,
             size_mb,
+            (None, VolumeFilesystem::Ext4),
+        )
+        .await
+    }
+
+    pub async fn create_ntfs(
+        &self,
+        name: String,
+        mode: VolumeMode,
+        from_volume: Option<String>,
+        size_mb: u64,
+    ) -> Result<VolumeRecord, VolumeError> {
+        if mode == VolumeMode::ReadOnly && from_volume.is_none() {
+            return Err(VolumeError::ReadOnlyNtfsSourceRequired);
+        }
+        if !(16..(1 << 21)).contains(&size_mb) {
+            return Err(VolumeError::InvalidNtfsSize);
+        }
+        self.create_with_source_owner(
+            name,
+            mode,
+            from_volume.map(|id| (id, None)),
             None,
+            size_mb,
+            (None, VolumeFilesystem::Ntfs),
         )
         .await
     }
@@ -312,7 +353,7 @@ impl VolumeManager {
             seed.map(|id| (id, None)),
             None,
             size_mb,
-            Some(owner),
+            (Some(owner), VolumeFilesystem::Ext4),
         )
         .await
     }
@@ -324,7 +365,7 @@ impl VolumeManager {
         from_volume: Option<(String, Option<&str>)>,
         source_config: Option<PathBuf>,
         size_mb: u64,
-        reserved_owner: Option<&str>,
+        (reserved_owner, mut filesystem): (Option<&str>, VolumeFilesystem),
     ) -> Result<VolumeRecord, VolumeError> {
         validate_name(&name)?;
         if size_mb == 0 {
@@ -373,6 +414,14 @@ impl VolumeManager {
             if parent.size_mb != size_mb {
                 return Err(VolumeError::SizeMismatch);
             }
+            if filesystem == VolumeFilesystem::Ntfs && parent.filesystem != filesystem
+                || reserved_owner.is_some()
+                    && source_owner.is_none()
+                    && parent.filesystem != filesystem
+            {
+                return Err(VolumeError::FilesystemMismatch);
+            }
+            filesystem = parent.filesystem;
             if parent.reserved_by_sandbox_id.is_none() && !parent.backing_layers.is_empty() {
                 // Committed layers are immutable and repository-owned. Materializing
                 // the child on mount preserves their descriptors without copying or
@@ -392,13 +441,14 @@ impl VolumeManager {
         } else if let Some(source_config) = source_config {
             Some(self.create_child_backing(&id, &source_config).await?)
         } else {
-            Some(self.create_empty_backing(&id, size_mb).await?)
+            Some(self.create_empty_backing(&id, size_mb, filesystem).await?)
         };
 
         let mut record = VolumeRecord {
             id,
             name,
             mode,
+            filesystem,
             size_mb,
             status: VolumeStatus::Ready,
             reserved_by_sandbox_id: reserved_owner.map(str::to_owned),
@@ -480,7 +530,7 @@ impl VolumeManager {
             Some((reference.to_owned(), Some(source_owner))),
             None,
             size_mb,
-            Some(child_owner),
+            (Some(child_owner), VolumeFilesystem::Ext4),
         )
         .await
     }
@@ -491,6 +541,7 @@ impl VolumeManager {
         mode: VolumeMode,
         size_mb: u64,
         backing_layers: Vec<OverlaybdLayerRef>,
+        filesystem: VolumeFilesystem,
     ) -> Result<VolumeRecord, VolumeError> {
         validate_name(&name)?;
         if size_mb == 0 || backing_layers.is_empty() {
@@ -511,6 +562,7 @@ impl VolumeManager {
             id: format!("vol_{}", Uuid::now_v7().simple()),
             name,
             mode,
+            filesystem,
             size_mb,
             status: VolumeStatus::Ready,
             reserved_by_sandbox_id: None,
@@ -790,9 +842,10 @@ impl VolumeManager {
         &self,
         volume_id: &str,
         size_mb: u64,
+        filesystem: VolumeFilesystem,
     ) -> Result<PathBuf, VolumeError> {
         let directory = self.data_dir(volume_id);
-        let raw = directory.join("base.ext4");
+        let raw = directory.join("base.raw");
         let commit = directory.join("base.commit");
         let image_config = directory.join("image.json");
         tokio::fs::create_dir_all(&directory)
@@ -800,27 +853,26 @@ impl VolumeManager {
             .map_err(|error| VolumeError::Storage(error.to_string()))?;
 
         let result = async {
-            let file = tokio::fs::File::create(&raw)
-                .await
-                .map_err(|error| VolumeError::Storage(error.to_string()))?;
-            file.set_len(
-                size_mb
-                    .checked_mul(BYTES_PER_MB)
-                    .ok_or(VolumeError::InvalidSize)?,
-            )
-            .await
-            .map_err(|error| VolumeError::Storage(error.to_string()))?;
-            drop(file);
-            let status = Command::new("mkfs.ext4")
-                .args(["-q", "-F"])
-                .arg(&raw)
-                .status()
-                .await
-                .map_err(|error| VolumeError::Storage(error.to_string()))?;
-            if !status.success() {
-                return Err(VolumeError::Storage(format!(
-                    "mkfs.ext4 exited with status {status}"
-                )));
+            let disk_bytes = size_mb
+                .checked_mul(BYTES_PER_MB)
+                .ok_or(VolumeError::InvalidSize)?;
+            match filesystem {
+                VolumeFilesystem::Ext4 => {
+                    let file = tokio::fs::File::create(&raw).await.map_err(volume_io)?;
+                    file.set_len(disk_bytes).await.map_err(volume_io)?;
+                    let status = Command::new("mkfs.ext4")
+                        .args(["-q", "-F"])
+                        .arg(&raw)
+                        .status()
+                        .await
+                        .map_err(volume_io)?;
+                    if !status.success() {
+                        return Err(VolumeError::Storage(format!(
+                            "mkfs.ext4 exited with status {status}"
+                        )));
+                    }
+                }
+                VolumeFilesystem::Ntfs => ntfs::format(&raw, disk_bytes).await?,
             }
             overlaybd::tools::package_raw_as_overlaybd(&raw, &commit)
                 .await
@@ -943,7 +995,9 @@ mod tests {
 
     use overlaybd::config::{ImageConfig, LayerConfig};
 
-    use super::{VolumeError, VolumeManager, VolumeMode, VolumeRecord, VolumeStatus};
+    use super::{
+        VolumeError, VolumeFilesystem, VolumeManager, VolumeMode, VolumeRecord, VolumeStatus,
+    };
     use crate::digest::sha256_digest;
     use crate::snapshot::backends::{PosixFsBackend, PosixFsBackendConfig};
     use crate::snapshot::{ManagedLayer, OverlaybdLayerRef};
@@ -1252,6 +1306,7 @@ mod tests {
                     size: 4096,
                     uuid: None,
                 })],
+                VolumeFilesystem::Ext4,
             )
             .await
             .expect("restore volume snapshot");
@@ -1265,5 +1320,16 @@ mod tests {
                 .mode,
             VolumeMode::ReadOnly
         );
+    }
+
+    #[tokio::test]
+    async fn windows_read_only_volume_requires_a_source() {
+        let temp = tempfile::tempdir().expect("temporary volume repository");
+        let manager = manager_at(temp.path()).await;
+        let error = manager
+            .create_ntfs("windows-read-only".into(), VolumeMode::ReadOnly, None, 64)
+            .await
+            .expect_err("a new NTFS filesystem needs its first writable Windows mount");
+        assert_eq!(error, VolumeError::ReadOnlyNtfsSourceRequired);
     }
 }

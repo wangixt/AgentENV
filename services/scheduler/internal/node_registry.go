@@ -245,6 +245,12 @@ func (r *AtomicNodeRegistry) heartbeatLocked(req *schedulerv1.HeartbeatRequest, 
 		if machineInfo != nil && machineInfo.CpuConfigJson == "" {
 			machineInfo.CpuConfigJson = prevCPU
 		}
+		// Pull snapshots from the legacy HTTP endpoint omit runtime capabilities.
+		// Preserve a heartbeat's capabilities for the same service instance.
+		if !deliverIntersection && machineInfo != nil && machineInfo.Stratovirt == nil &&
+			req.GetServiceInstanceId() == prev.node.GetServiceInstanceId() {
+			machineInfo.Stratovirt = cloneMachineInfo(prev.node.GetMachineInfo()).GetStratovirt()
+		}
 	}
 
 	record := observedNodeRecord{

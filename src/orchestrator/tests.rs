@@ -2880,6 +2880,7 @@ async fn volume_deletion_publication_and_terminal_cleanup_failures_are_retryable
         id: "vol_missing_backing".to_owned(),
         name: "missing-backing".to_owned(),
         mode: VolumeMode::Exclusive,
+        filesystem: Default::default(),
         size_mb: 1024,
         status: VolumeStatus::Ready,
         reserved_by_sandbox_id: Some(sandbox.id.to_string()),
@@ -2991,6 +2992,65 @@ async fn buildkit_workers_are_hidden_but_keep_scheduler_bindings() -> Result<()>
     assert_eq!(orchestrator.list_sandbox_ids().await?, vec![id]);
     orchestrator.unregister_template_build(id).await;
     assert!(orchestrator.list_sandbox_ids().await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn windows_sandboxes_are_deleted_on_expiry_and_shutdown() -> anyhow::Result<()> {
+    use crate::cfg::WindowsTemplateConfig;
+    use crate::sandbox::stratovirt::WindowsSandboxBuildSpec;
+
+    let dir = tempfile::tempdir()?;
+    let disk = dir.path().join("base.qcow2");
+    let mut header = [0; 32];
+    header[..4].copy_from_slice(b"QFI\xfb");
+    header[24..].copy_from_slice(&(200u64 << 30).to_be_bytes());
+    std::fs::write(&disk, header)?;
+    let spec = WindowsSandboxBuildSpec::new(
+        "stratovirt".into(),
+        WindowsTemplateConfig {
+            firmware: disk.clone(),
+            uefi_vars: disk.clone(),
+            disk,
+            disk_format: crate::cfg::WindowsDiskFormat::Qcow2,
+            cpus: 8,
+            memory_mib: 8192,
+            envd_version: None,
+            image_versions: Default::default(),
+        },
+    )?;
+    let behavior = Arc::new(MockBehavior::new());
+    behavior.set_on_operation(
+        MockOperation::Pause,
+        Arc::new(|| panic!("Windows must be deleted without pausing")),
+    );
+    let orchestrator = make_orchestrator_without_background_with_factory(
+        InMemoryMetadataStore::new(),
+        MockBackendFactory::with_behavior(behavior.clone()),
+    );
+    let mut request = create_request(Some(0), &[]);
+    request.source = SandboxLaunchSource::Windows {
+        template_id: "windows-arm64".into(),
+        spec: Box::new(spec),
+    };
+    let expired = orchestrator.create_sandbox(request.clone()).await?;
+    request.timeout = Some(Duration::from_secs(60));
+    let running = orchestrator.create_sandbox(request).await?;
+    assert_eq!(expired.backend, SandboxBackendKind::StratoVirt);
+    assert!(matches!(
+        expired.timeout_action,
+        SandboxTimeoutAction::Delete
+    ));
+    assert_eq!(
+        orchestrator.evict_expired_sandboxes().await?,
+        vec![expired.id]
+    );
+    assert!(orchestrator.get_sandbox(&expired.id).await?.is_none());
+    assert!(orchestrator.get_sandbox(&running.id).await?.is_some());
+
+    orchestrator.shutdown().await?;
+    assert!(orchestrator.get_sandbox(&running.id).await?.is_none());
+    assert_eq!(behavior.stop_calls(), 2);
     Ok(())
 }
 
@@ -3142,6 +3202,7 @@ async fn buildkit_cache_publication_failure_releases_worker_after_stop() -> anyh
         id: "vol_missing_backing".to_owned(),
         name: "missing-backing".to_owned(),
         mode: VolumeMode::Exclusive,
+        filesystem: Default::default(),
         size_mb: 1024,
         status: VolumeStatus::Ready,
         reserved_by_sandbox_id: Some(sandbox.id.to_string()),

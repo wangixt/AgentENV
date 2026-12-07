@@ -3,6 +3,7 @@ mod backend;
 pub(crate) mod custom_extension;
 mod envd;
 mod extra_drive;
+mod factory;
 mod firecracker;
 mod guest_volumes;
 pub(crate) mod logs;
@@ -12,6 +13,7 @@ pub(crate) mod mock;
 mod network;
 mod process;
 mod runtime_versions;
+pub mod stratovirt;
 mod tools_image;
 mod ublk;
 
@@ -33,10 +35,11 @@ pub use ::envd::process::Signal;
 pub use access::{EnvdAccessToken, SandboxAccessTokenGenerator};
 pub use backend::{
     publish_captured, CapturedSandboxSnapshot, PausedSandboxState, SandboxBackend,
-    SandboxBackendFactory, SandboxCaptureError, SandboxCaptureResult, SandboxExecutor,
-    SandboxForkResult, SandboxForkSpec, SandboxForkSpecs, SandboxRuntimeInfo,
+    SandboxBackendFactory, SandboxBackendKind, SandboxCaptureError, SandboxCaptureResult,
+    SandboxExecutor, SandboxForkResult, SandboxForkSpec, SandboxForkSpecs, SandboxRuntimeInfo,
 };
 pub use envd::EnvdApi;
+pub use factory::NodeSandboxFactory;
 pub(crate) use firecracker::record_startup_pack;
 pub use firecracker::{
     FirecrackerCaptureArtifacts, FirecrackerCommonConfig, FirecrackerPausedState, FirecrackerPool,

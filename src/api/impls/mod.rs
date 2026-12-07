@@ -9,6 +9,7 @@ mod snapshots;
 mod template;
 mod template_helpers;
 mod volumes;
+pub(crate) mod windows;
 
 use std::sync::Arc;
 

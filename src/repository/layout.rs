@@ -155,6 +155,10 @@ pub enum SnapshotFile {
     VmState,
     FirecrackerManifest,
     StartupManifest,
+    WindowsDisk,
+    WindowsFirmware,
+    WindowsVariables,
+    WindowsMemory,
 }
 
 impl SnapshotFile {
@@ -164,6 +168,10 @@ impl SnapshotFile {
             Self::VmState => "vm_state.bin",
             Self::FirecrackerManifest => "firecracker-manifest.json",
             Self::StartupManifest => "memory-startup.pack",
+            Self::WindowsDisk => "windows-disk.img",
+            Self::WindowsFirmware => "windows-firmware.raw",
+            Self::WindowsVariables => "windows-vars.raw",
+            Self::WindowsMemory => "windows-memory.bin",
         }
     }
 }

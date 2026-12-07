@@ -263,6 +263,70 @@ func TestScheduleOnlyConsidersReadyNodes(t *testing.T) {
 	}
 }
 
+func TestScheduleWindowsRequiresCompatibleWorker(t *testing.T) {
+	ctx := context.Background()
+	registry := NewAtomicNodeRegistry([]Node{
+		{ID: "linux", Endpoint: "http://linux"},
+		{ID: "arm", Endpoint: "http://arm"},
+		{ID: "windows", Endpoint: "http://windows"},
+	}, defaultObservedReportTTL)
+	service := NewService(zap.NewNop(), registry, NewStrategy("round_robin"),
+		NewInMemoryBindingStore(defaultObservedReportTTL))
+	for _, report := range []struct {
+		id      string
+		machine *schedulerv1.MachineInfo
+	}{
+		{"linux", &schedulerv1.MachineInfo{CpuArchitecture: "x86_64"}},
+		{"arm", &schedulerv1.MachineInfo{CpuArchitecture: "aarch64"}},
+		{"windows", &schedulerv1.MachineInfo{
+			CpuArchitecture: "aarch64",
+			Stratovirt: &schedulerv1.StratoVirtCapability{
+				FirmwareDigests: []string{"firmware"}, VmmDigest: "build", CpuProfile: "cpu",
+				TemplateIds: []string{"windows-local"}, Ublk: true,
+			},
+		}},
+	} {
+		if _, err := service.Heartbeat(ctx, &schedulerv1.HeartbeatRequest{
+			NodeId: report.id, ClusterId: "cluster-test", ServiceInstanceId: report.id + "-1",
+			MachineInfo: report.machine,
+			Snapshot:    &schedulerv1.NodeSnapshot{Status: schedulerv1.NodeStatus_NODE_STATUS_READY},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runtime := &schedulerv1.RuntimeRequirement{
+		Backend: "stratovirt", Architecture: "aarch64", VirtualizationMode: "kvm",
+		FirmwareDigest: "firmware", VmmDigest: "build", CpuProfile: "cpu", RequiresUblk: true,
+	}
+	request := &schedulerv1.ScheduleRequest{Hint: &schedulerv1.ScheduleRequestHint{
+		Kind: &schedulerv1.ScheduleRequestHint_NewSandbox{
+			NewSandbox: &schedulerv1.NewSandboxHint{TemplateId: "windows-local", Runtime: runtime},
+		},
+	}}
+	for range 5 {
+		response, err := service.Schedule(ctx, request)
+		if err != nil || response.GetNode().GetNodeId() != "windows" {
+			t.Fatalf("expected the compatible Windows worker, got %v, %v", response, err)
+		}
+	}
+	runtime.CpuProfile = "incompatible"
+	if _, err := service.Schedule(ctx, request); status.Code(err) != codes.Unavailable {
+		t.Fatalf("expected unavailable for incompatible snapshot, got %v", err)
+	}
+	runtime.CpuProfile = "cpu"
+	runtime.NodeLocal = true
+	request.GetHint().GetNewSandbox().TemplateId = "missing-local-template"
+	if _, err := service.Schedule(ctx, request); status.Code(err) != codes.Unavailable {
+		t.Fatalf("expected unavailable for unregistered local template, got %v", err)
+	}
+	request.GetHint().GetNewSandbox().Runtime = nil
+	request.GetHint().GetNewSandbox().TemplateId = "windows-local"
+	response, err := service.Schedule(ctx, request)
+	if err != nil || response.GetNode().GetNodeId() != "windows" {
+		t.Fatalf("expected the registered template worker, got %v, %v", response, err)
+	}
+}
+
 func TestGetObservedNodeAfterHeartbeat(t *testing.T) {
 	service := NewService(
 		zap.NewNop(),

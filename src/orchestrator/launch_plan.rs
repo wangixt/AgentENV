@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use super::store::{NewTimeout, SandboxMetadata};
 use super::types::SandboxState;
+use crate::sandbox::stratovirt::WindowsSandboxBuildSpec;
 use crate::sandbox::{
     EnvdAccessToken, FreshSandboxBuildSpec, PausedSandboxState, SandboxLaunchConfig,
 };
@@ -22,6 +23,9 @@ pub(super) enum CreateLaunchSource {
     },
     Fresh {
         build_spec: Box<FreshSandboxBuildSpec>,
+    },
+    Windows {
+        spec: Box<WindowsSandboxBuildSpec>,
     },
 }
 
@@ -86,6 +90,22 @@ impl LaunchPlan {
             timeout,
             resources,
             envd_access_token,
+        }))
+    }
+
+    pub(super) fn for_create_windows(
+        sandbox_id: SandboxId,
+        spec: Box<WindowsSandboxBuildSpec>,
+        launch_config: SandboxLaunchConfig,
+        metadata: SandboxMetadata,
+        timeout: NewTimeout,
+    ) -> Self {
+        Self::Create(Box::new(CreateLaunchPlan {
+            sandbox_id,
+            source: CreateLaunchSource::Windows { spec },
+            launch_config,
+            metadata,
+            timeout,
         }))
     }
 

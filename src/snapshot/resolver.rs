@@ -21,6 +21,7 @@ use super::{
     CommittedAttachedDrive, CommittedSnapshot, OverlaybdLayerRef, ResolvedAttachedDrive,
     RunnableSnapshot, RuntimeArtifactLease, SnapshotId, SnapshotRecord,
 };
+use crate::cfg::WindowsDiskFormat;
 use crate::image::cache::OverlaybdLayerStore;
 use crate::p2p::P2pTransport;
 use crate::repository::{
@@ -103,7 +104,60 @@ impl SnapshotRuntimeResolver for RepositoryRuntimeResolver {
                     reason: format!("snapshot '{id}' is not ready"),
                 })?;
         let mut handles: Vec<CacheHandle> = Vec::new();
-        let vm_state_path = self.vm_state_path(id, &mut handles).await?;
+        if let Some(windows) = committed.windows.as_ref() {
+            let mut windows = windows.clone();
+            windows.firmware = self
+                .fixed_artifact_path(id, SnapshotFile::WindowsFirmware, &mut handles)
+                .await?;
+            windows.uefi_vars = self
+                .fixed_artifact_path(id, SnapshotFile::WindowsVariables, &mut handles)
+                .await?;
+            let disk = if windows.disk_format == WindowsDiskFormat::Overlaybd {
+                self.materialize_and_pin(
+                    &committed.rootfs_layers,
+                    &self.image_materializer.rootfs_image_config_path(id),
+                    &format!("Windows disk for snapshot '{id}'"),
+                    &runtime_image_cache_key(id, "rootfs/image.json"),
+                    LayerRole::Rootfs,
+                    &mut handles,
+                )
+                .await?
+            } else {
+                self.fixed_artifact_path(id, SnapshotFile::WindowsDisk, &mut handles)
+                    .await?
+            };
+            let state = if windows.migration.is_some() {
+                windows.memory_file = self
+                    .fixed_artifact_path(id, SnapshotFile::WindowsMemory, &mut handles)
+                    .await?;
+                self.fixed_artifact_path(id, SnapshotFile::VmState, &mut handles)
+                    .await?
+            } else {
+                PathBuf::new()
+            };
+            let mut manifest = SandboxSnapshotManifest::for_windows(
+                windows,
+                disk,
+                u64::from(snapshot.resources.disk_size_mib) << 20,
+                state,
+            )
+            .map_err(|error| RepositoryError::backend("resolve StratoVirt manifest", error))?;
+            let drives = self
+                .resolve_attached_drives(id, committed, &mut handles)
+                .await?;
+            manifest = hydrate_runtime_manifest(
+                manifest.clone(),
+                manifest.vm_state.path.clone(),
+                PathBuf::new(),
+                manifest.rootfs.image_config_path.clone(),
+                &drives,
+            )?;
+            let lease = Arc::new(CacheArtifactLease { _handles: handles });
+            return Ok(RunnableSnapshot::new((*snapshot).clone(), manifest, lease));
+        }
+        let vm_state_path = self
+            .fixed_artifact_path(id, SnapshotFile::VmState, &mut handles)
+            .await?;
         let committed_manifest = self.load_firecracker_manifest(id).await?;
 
         let memory_layers = committed
@@ -160,17 +214,18 @@ impl SnapshotRuntimeResolver for RepositoryRuntimeResolver {
 }
 
 impl RepositoryRuntimeResolver {
-    async fn vm_state_path(
+    async fn fixed_artifact_path(
         &self,
         id: &SnapshotId,
+        file: SnapshotFile,
         handles: &mut Vec<CacheHandle>,
     ) -> RepositoryResult<PathBuf> {
-        let key = BlobKey::Snapshot(id.clone(), SnapshotFile::VmState);
-        let name = SnapshotFile::VmState.name();
+        let key = BlobKey::Snapshot(id.clone(), file);
+        let name = file.name();
         if let BlobLocation::Local(path) = self.repository.locate_blob(&key)? {
             if !path.exists() {
                 return Err(RepositoryError::ArtifactNotFound {
-                    artifact: format!("vm state at {}", path.display()),
+                    artifact: format!("{name} at {}", path.display()),
                 });
             }
             return Ok(path);
@@ -190,7 +245,7 @@ impl RepositoryRuntimeResolver {
                                 debug!(
                                     key = %p2p_key,
                                     error = %error,
-                                    "P2P vm_state fetch failed; using repository fallback"
+                                "P2P fixed artifact fetch failed; using repository fallback"
                                 );
                             }
                         }
@@ -200,7 +255,7 @@ impl RepositoryRuntimeResolver {
             })
             .await
             .map_err(|error| RepositoryError::ArtifactNotFound {
-                artifact: format!("vm state artifact for snapshot '{id}': {error}"),
+                artifact: format!("{name} artifact for snapshot '{id}': {error}"),
             })?;
         let path = handle.path().to_path_buf();
         handles.push(handle);

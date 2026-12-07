@@ -19,7 +19,52 @@ pub(crate) fn detect_machine_info() -> MachineInfo {
             .unwrap_or_else(|| "unknown".to_string()),
         cpu_architecture: std::env::consts::ARCH.to_string(),
         cpu_config_json: None,
+        stratovirt: detect_stratovirt(),
     }
+}
+
+fn detect_stratovirt() -> Option<crate::proto::scheduler::StratoVirtCapability> {
+    use crate::cfg::ConfigManager;
+    use crate::digest::FileDigest;
+    use crate::virtualization::VirtualizationMode;
+
+    if !cfg!(target_arch = "aarch64") {
+        return None;
+    }
+    let config = ConfigManager::global_config();
+    if config.virtualization_mode != VirtualizationMode::Kvm {
+        return None;
+    }
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/kvm")
+        .ok()?;
+    let stratovirt = config.stratovirt.as_ref()?;
+    let binary = which::which(&stratovirt.binary).ok()?;
+    let vmm_digest = FileDigest::describe_blocking(&binary).ok()?.sha256;
+    let mut firmware_digests: Vec<_> = stratovirt
+        .templates
+        .values()
+        .map(|template| &template.firmware)
+        .chain(&stratovirt.firmware_compatibility)
+        .filter_map(|path| {
+            FileDigest::describe_blocking(path)
+                .ok()
+                .map(|file| file.sha256)
+        })
+        .collect();
+    firmware_digests.sort_unstable();
+    firmware_digests.dedup();
+    let mut template_ids: Vec<_> = stratovirt.templates.keys().cloned().collect();
+    template_ids.sort_unstable();
+    Some(crate::proto::scheduler::StratoVirtCapability {
+        firmware_digests,
+        vmm_digest,
+        cpu_profile: crate::sandbox::stratovirt::cpu_profile().ok()?,
+        template_ids,
+        ublk: PathBuf::from("/dev/ublk-control").exists(),
+    })
 }
 
 /// Runs `cpu-template-helper template dump` and returns the JSON output.

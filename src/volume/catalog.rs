@@ -476,6 +476,7 @@ mod tests {
             id: format!("vol_{index:06}"),
             name: format!("data-{index:06}"),
             mode: VolumeMode::Exclusive,
+            filesystem: Default::default(),
             size_mb: crate::volume::DEFAULT_VOLUME_SIZE_MB,
             status: VolumeStatus::Ready,
             reserved_by_sandbox_id: None,

@@ -25,6 +25,8 @@ pub struct SnapshotVolume {
     pub mount_path: String,
     #[serde(default)]
     pub mode: VolumeMode,
+    #[serde(default)]
+    pub filesystem: crate::types::VolumeFilesystem,
     pub size_mb: u64,
     pub layers: Vec<OverlaybdLayerRef>,
 }
@@ -361,6 +363,8 @@ pub struct CommittedSnapshot {
     /// recording failures.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_startup: Option<crate::snapshot::MemoryStartupPackInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows: Option<super::manifest::WindowsSnapshotArtifacts>,
 }
 
 #[cfg(test)]
@@ -384,6 +388,7 @@ impl CommittedSnapshot {
             disk_publications: Vec::new(),
             custom_extension_params: None,
             memory_startup: None,
+            windows: None,
         }
     }
 }
@@ -730,6 +735,7 @@ mod tests {
             .push(SnapshotVolume {
                 mount_path: "/mnt/data".to_string(),
                 mode: VolumeMode::ReadOnly,
+                filesystem: Default::default(),
                 size_mb: 1024,
                 layers: vec![OverlaybdLayerRef::Managed(ManagedLayer {
                     digest: "sha256:abc".to_string(),

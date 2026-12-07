@@ -106,6 +106,14 @@ pub struct SandboxRuntimeInfo {
     pub runtime_artifacts: RuntimeArtifactSet,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SandboxBackendKind {
+    #[default]
+    Firecracker,
+    StratoVirt,
+}
+
 /// Opaque captured snapshot artifacts produced from a running sandbox.
 ///
 /// Unlike [`PausedSandboxState`], this value is intended for one-shot
@@ -198,6 +206,11 @@ pub trait SandboxBackend: Send + 'static {
     /// guest I/O never blocks lifecycle operations.
     fn envd(&self) -> Option<Arc<dyn EnvdApi>>;
 
+    /// Connect to this sandbox's graphical console, when one is available.
+    async fn connect_console(&mut self) -> Result<Option<tokio::net::TcpStream>> {
+        Ok(None)
+    }
+
     /// Start the sandbox and block until readiness.
     async fn start(&mut self) -> Result<()>;
 
@@ -241,6 +254,13 @@ pub trait SandboxBackend: Send + 'static {
     /// runtime before failing, so callers must not keep treating the sandbox
     /// as safely runnable.
     async fn snapshot(&mut self) -> SandboxCaptureResult<CapturedSandboxSnapshot>;
+
+    /// Capture disks after orderly guest shutdown, then boot the source again.
+    async fn disk_snapshot(&mut self) -> SandboxCaptureResult<CapturedSandboxSnapshot> {
+        Err(SandboxCaptureError::recoverable(anyhow::anyhow!(
+            "this sandbox backend does not support cold disk snapshots"
+        )))
+    }
 
     /// Fork this running sandbox into ready child backends.
     ///
@@ -325,6 +345,14 @@ pub trait SandboxBackendFactory: Send + Sync + 'static {
         build_spec: FreshSandboxBuildSpec,
         launch_config: SandboxLaunchConfig,
     ) -> Result<Box<dyn SandboxBackend>>;
+
+    fn build_windows(
+        &self,
+        _spec: super::stratovirt::WindowsSandboxBuildSpec,
+        _launch_config: SandboxLaunchConfig,
+    ) -> Result<Box<dyn SandboxBackend>> {
+        anyhow::bail!("this sandbox factory cannot start Windows templates")
+    }
 
     /// Build a sandbox backend from a runnable committed snapshot plus launch request.
     fn build_from_snapshot(

@@ -76,6 +76,11 @@ fn upload_artifact(key: &BlobKey) -> OssUploadArtifact {
             OssUploadArtifact::FirecrackerManifest
         }
         BlobKey::Snapshot(_, SnapshotFile::StartupManifest) => OssUploadArtifact::StartupPack,
+        BlobKey::Snapshot(_, SnapshotFile::WindowsDisk) => OssUploadArtifact::RootfsLayer,
+        BlobKey::Snapshot(_, SnapshotFile::WindowsMemory) => OssUploadArtifact::MemoryLayer,
+        BlobKey::Snapshot(_, SnapshotFile::WindowsFirmware | SnapshotFile::WindowsVariables) => {
+            OssUploadArtifact::VmState
+        }
     }
 }
 

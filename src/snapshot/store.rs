@@ -14,7 +14,7 @@ use super::{
     CommittedAttachedDrive, ExternalLayer, ManagedLayer, OverlaybdLayerRef,
     PersistedDiskImagePublication, SnapshotId, SnapshotPublishMetadata,
 };
-use crate::cfg::SnapshotImageStoragePolicy;
+use crate::cfg::{SnapshotImageStoragePolicy, WindowsDiskFormat};
 use crate::overlaybd::{write_dense_overlaybd_layer_to_file, OverlaybdCompactOutput};
 use crate::repository::{
     BlobBody, BlobKey, LayerRole, Repository, RepositoryError, RepositoryResult, SnapshotFile,
@@ -145,7 +145,10 @@ impl<'a, R: Repository + ?Sized> LayerStore<'a, R> {
         Vec<CommittedAttachedDrive>,
     )> {
         let id = &metadata.id;
-        validate_image_configs(manifest)?;
+        let windows = manifest.windows.as_ref();
+        if windows.is_none() {
+            validate_image_configs(manifest)?;
+        }
         let exporter = matches!(
             self.image_storage,
             SnapshotImageStoragePolicy::SourceRegistry
@@ -155,33 +158,68 @@ impl<'a, R: Repository + ?Sized> LayerStore<'a, R> {
         // Rootfs is exported with the effective runtime config.
         let rootfs_config =
             SnapshotOciConfigInput::new(&metadata.context, metadata.image_configs.rootfs_config());
-        let rootfs_layers = self
-            .store_disk_image(
-                exporter.as_ref(),
-                id,
-                DiskImageSubject::Rootfs,
-                &manifest.rootfs.image_config_path,
-                Some(rootfs_config),
-            )
-            .await?;
-        let memory_layers = self
-            .store_memory_layers(&manifest.memory.image_config_path)
-            .await?;
-
-        self.repository
-            .put_blob(
-                &BlobKey::Snapshot(id.clone(), SnapshotFile::VmState),
-                BlobBody::File(&manifest.vm_state.path),
-            )
-            .await?;
-        let manifest_bytes = serde_json::to_vec_pretty(manifest)
-            .map_err(|error| RepositoryError::backend("serialize firecracker manifest", error))?;
-        self.repository
-            .put_blob(
-                &BlobKey::Snapshot(id.clone(), SnapshotFile::FirecrackerManifest),
-                BlobBody::Bytes(manifest_bytes),
-            )
-            .await?;
+        let (rootfs_layers, memory_layers) = if let Some(windows) = windows {
+            let rootfs_layers = if windows.disk_format == WindowsDiskFormat::Overlaybd {
+                self.store_disk_layers(&manifest.rootfs.image_config_path, LayerRole::Rootfs, true)
+                    .await?
+            } else {
+                self.repository
+                    .put_blob(
+                        &BlobKey::Snapshot(id.clone(), SnapshotFile::WindowsDisk),
+                        BlobBody::File(&manifest.rootfs.image_config_path),
+                    )
+                    .await?;
+                Vec::new()
+            };
+            for (kind, path) in [
+                (SnapshotFile::WindowsFirmware, &windows.firmware),
+                (SnapshotFile::WindowsVariables, &windows.uefi_vars),
+            ] {
+                self.repository
+                    .put_blob(&BlobKey::Snapshot(id.clone(), kind), BlobBody::File(path))
+                    .await?;
+            }
+            if windows.migration.is_some() {
+                for (kind, path) in [
+                    (SnapshotFile::VmState, &manifest.vm_state.path),
+                    (SnapshotFile::WindowsMemory, &windows.memory_file),
+                ] {
+                    self.repository
+                        .put_blob(&BlobKey::Snapshot(id.clone(), kind), BlobBody::File(path))
+                        .await?;
+                }
+            }
+            (rootfs_layers, Vec::new())
+        } else {
+            let rootfs_layers = self
+                .store_disk_image(
+                    exporter.as_ref(),
+                    id,
+                    DiskImageSubject::Rootfs,
+                    &manifest.rootfs.image_config_path,
+                    Some(rootfs_config),
+                )
+                .await?;
+            let memory_layers = self
+                .store_memory_layers(&manifest.memory.image_config_path)
+                .await?;
+            self.repository
+                .put_blob(
+                    &BlobKey::Snapshot(id.clone(), SnapshotFile::VmState),
+                    BlobBody::File(&manifest.vm_state.path),
+                )
+                .await?;
+            let manifest_bytes = serde_json::to_vec_pretty(manifest).map_err(|error| {
+                RepositoryError::backend("serialize firecracker manifest", error)
+            })?;
+            self.repository
+                .put_blob(
+                    &BlobKey::Snapshot(id.clone(), SnapshotFile::FirecrackerManifest),
+                    BlobBody::Bytes(manifest_bytes),
+                )
+                .await?;
+            (rootfs_layers, memory_layers)
+        };
 
         let mut attached_drives = Vec::with_capacity(manifest.attached_drives.len());
         for drive in &manifest.attached_drives {
@@ -189,7 +227,7 @@ impl<'a, R: Repository + ?Sized> LayerStore<'a, R> {
             // is regenerated by the runtime resolver.
             let layers = self
                 .store_disk_image(
-                    exporter.as_ref(),
+                    exporter.as_ref().filter(|_| windows.is_none()),
                     id,
                     DiskImageSubject::AttachedDrive {
                         drive_id: drive.drive_id.clone(),

@@ -12,6 +12,10 @@ use crate::types::{ImageConfigs, SandboxId, SandboxResources};
 #[derive(Clone)]
 pub enum SandboxLaunchSource {
     Snapshot(Box<crate::snapshot::RunnableSnapshot>),
+    Windows {
+        template_id: String,
+        spec: Box<crate::sandbox::stratovirt::WindowsSandboxBuildSpec>,
+    },
     Image {
         image_ref: String,
         overlaybd_config_path: PathBuf,

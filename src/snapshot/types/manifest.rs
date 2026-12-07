@@ -3,15 +3,17 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::cfg::WindowsDiskFormat;
 use crate::types::{ExtraDrive, ExtraDriveKind};
 
 pub(crate) const MANIFEST_FORMAT_VERSION: u32 = 1;
 
 /// Name `backend` takes when a record predates the field.
 pub const FIRECRACKER_BACKEND: &str = "firecracker";
+pub const STRATOVIRT_BACKEND: &str = "stratovirt";
 
 /// Names a restore knows how to reach a VMM by.
-const KNOWN_BACKENDS: &[&str] = &[FIRECRACKER_BACKEND];
+const KNOWN_BACKENDS: &[&str] = &[FIRECRACKER_BACKEND, STRATOVIRT_BACKEND];
 
 fn default_backend() -> String {
     FIRECRACKER_BACKEND.to_string()
@@ -56,6 +58,35 @@ pub struct SandboxSnapshotManifest {
     /// disabled consumption, and best-effort manifest resolution failures.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_startup_pack: Option<crate::snapshot::ResolvedStartupPack>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows: Option<WindowsSnapshotArtifacts>,
+}
+
+/// The StratoVirt boot profile. Local paths are filled only during capture or resolution.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowsSnapshotArtifacts {
+    pub disk_format: WindowsDiskFormat,
+    pub firmware_digest: String,
+    #[serde(default)]
+    pub image_versions: crate::cfg::WindowsImageVersions,
+    /// RAM capture requires the creating VMM binary and KVM CPU profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub migration: Option<WindowsMigrationProfile>,
+    #[serde(skip)]
+    pub firmware: PathBuf,
+    #[serde(skip)]
+    pub uefi_vars: PathBuf,
+    #[serde(skip)]
+    pub memory_file: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowsMigrationProfile {
+    pub format_version: u32,
+    pub vmm_digest: String,
+    pub cpu_profile: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,6 +127,25 @@ pub struct SnapshotAttachedDriveArtifacts {
 }
 
 impl SandboxSnapshotManifest {
+    pub fn for_windows(
+        artifact: WindowsSnapshotArtifacts,
+        disk_path: PathBuf,
+        disk_bytes: u64,
+        state_path: PathBuf,
+    ) -> Result<Self> {
+        let mut manifest = Self::new(
+            STRATOVIRT_BACKEND,
+            state_path,
+            PathBuf::new(),
+            0,
+            disk_path,
+            disk_bytes,
+            &[],
+        )?;
+        manifest.windows = Some(artifact);
+        Ok(manifest)
+    }
+
     /// Describe a capture `backend` wrote. Pass the backend's own name, one
     /// of the `*_BACKEND` constants, so a restore reaches the VMM which took
     /// it. A name no restore knows is refused here, before it reaches a
@@ -133,6 +183,7 @@ impl SandboxSnapshotManifest {
                 .filter(|drive| !drive.uses_reserved_slot())
                 .count(),
             memory_startup_pack: None,
+            windows: None,
         }
         .with_extra_drives(attached_drives)
     }
@@ -290,6 +341,7 @@ mod tests {
             volume_drive_slots: 0,
             physical_extra_drive_count: 1,
             memory_startup_pack: None,
+            windows: None,
         };
 
         let drives = manifest.extra_drives();

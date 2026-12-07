@@ -66,6 +66,7 @@ where
         disk_publications: disk_publications.clone(),
         // Attached later by the startup-manifest continuation.
         memory_startup: None,
+        windows: manifest.windows.clone(),
     };
     match catalog::commit(repository, &metadata, committed).await {
         Ok(record) => {

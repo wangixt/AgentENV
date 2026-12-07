@@ -51,6 +51,29 @@ message NewColdSandboxHint {
 message NewSandboxHint {
   // Sandbox metadata key/value pairs parsed from the request body.
   map<string, string> metadata = 1;
+  string template_id = 2;
+  RuntimeRequirement runtime = 3;
+  bool attach_volumes = 4;
+}
+
+// RuntimeRequirement is derived from the template catalog by the gateway.
+message RuntimeRequirement {
+  string backend = 1;
+  string architecture = 2;
+  string virtualization_mode = 3;
+  string firmware_digest = 4;
+  string vmm_digest = 5;
+  string cpu_profile = 6;
+  bool node_local = 7;
+  bool requires_ublk = 8;
+}
+
+message StratoVirtCapability {
+  repeated string firmware_digests = 1;
+  string vmm_digest = 2;
+  string cpu_profile = 3;
+  repeated string template_ids = 4;
+  bool ublk = 5;
 }
 
 message ScheduleRequest {
@@ -89,6 +112,7 @@ message MachineInfo {
   string cpu_model_name = 3;
   string cpu_architecture = 4;
   string cpu_config_json = 5;
+  StratoVirtCapability stratovirt = 6;
 }
 
 message DiskMetric {

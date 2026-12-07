@@ -20,7 +20,7 @@ pub use overlaybd_layer::{ExternalLayer, ManagedLayer, OverlaybdLayerRef};
 pub use resources::{bytes_to_mib_ceil, SandboxResources};
 pub use runtime_artifacts::RuntimeArtifactSet;
 pub use snapshot_id::{SnapshotAlias, SnapshotId};
-pub use volume_mode::VolumeMode;
+pub use volume_mode::{VolumeFilesystem, VolumeMode};
 
 /// Custom extension params: an opaque JSON object interpreted only by the
 /// custom extension. `None` and an empty map are equivalent (empty params).

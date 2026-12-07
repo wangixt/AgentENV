@@ -192,6 +192,45 @@ func TestNewServerRejectsEmptyAPIKey(t *testing.T) {
 	}
 }
 
+func TestGatewayResolvesWindowsTemplateRequirements(t *testing.T) {
+	catalog := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/templates/windows/requirements" ||
+			r.Header.Get(headerAPIKey) != testAPIKey {
+			t.Errorf("unexpected catalog request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		_, _ = io.WriteString(w, `{
+			"backend":"stratovirt","architecture":"aarch64","virtualizationMode":"kvm",
+			"firmwareDigest":"firmware","vmmDigest":"binary","cpuProfile":"cpu"
+		}`)
+	}))
+	defer catalog.Close()
+	var scheduled *schedulerv1.NewSandboxHint
+	scheduler := stubSchedulerClient{
+		listNodesFunc: func(context.Context, *schedulerv1.ListNodesRequest, ...grpc.CallOption) (*schedulerv1.ListNodesResponse, error) {
+			return &schedulerv1.ListNodesResponse{Nodes: []*schedulerv1.Node{{Endpoint: catalog.URL}}}, nil
+		},
+		scheduleFunc: func(_ context.Context, req *schedulerv1.ScheduleRequest, _ ...grpc.CallOption) (*schedulerv1.ScheduleResponse, error) {
+			scheduled = req.GetHint().GetNewSandbox()
+			return nil, status.Error(codes.Unavailable, "test has no workers")
+		},
+	}
+	server := newTestServer(t, scheduler, time.Second, 1024)
+	request := httptest.NewRequest(http.MethodPost, "/v2/sandboxes", strings.NewReader(
+		`{"templateID":"windows","metadata":{"backend":"firecracker"},"volumeMounts":[{"path":"/data","name":"data"}]}`,
+	))
+	response := httptest.NewRecorder()
+	authenticatedTestHandler(server).ServeHTTP(response, request)
+	runtime := scheduled.GetRuntime()
+	if response.Code != http.StatusServiceUnavailable || scheduled.GetTemplateId() != "windows" ||
+		runtime.GetBackend() != "stratovirt" || runtime.GetArchitecture() != "aarch64" ||
+		runtime.GetVirtualizationMode() != "kvm" || runtime.GetFirmwareDigest() != "firmware" ||
+		runtime.GetVmmDigest() != "binary" || runtime.GetCpuProfile() != "cpu" || !runtime.GetRequiresUblk() {
+		t.Fatalf("unexpected scheduling request %v (HTTP %d)", scheduled, response.Code)
+	}
+}
+
 func TestGatewayRequiresExactAPIKey(t *testing.T) {
 	server := newTestServer(t, stubSchedulerClient{}, time.Second, 1024)
 	handler := server.Handler()

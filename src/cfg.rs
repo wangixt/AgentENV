@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -98,6 +99,8 @@ pub struct AppConfig {
     pub virtualization_mode: VirtualizationMode,
     #[config(nested)]
     pub firecracker: FirecrackerConfig,
+    /// Local Windows templates served by StratoVirt on this node.
+    pub stratovirt: Option<StratoVirtConfig>,
     #[config(nested)]
     pub kernel: KernelConfig,
     #[config(nested)]
@@ -143,6 +146,61 @@ pub struct AppConfig {
     pub network: NetworkConfig,
     #[config(nested)]
     pub custom_extension: CustomExtensionConfig,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct StratoVirtConfig {
+    pub binary: PathBuf,
+    #[serde(default)]
+    pub templates: HashMap<String, WindowsTemplateConfig>,
+    /// Firmware accepted for scheduling repository-backed Windows templates.
+    #[serde(default)]
+    pub firmware_compatibility: Vec<PathBuf>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct WindowsTemplateConfig {
+    pub disk: PathBuf,
+    #[serde(default)]
+    pub disk_format: WindowsDiskFormat,
+    pub firmware: PathBuf,
+    pub uefi_vars: PathBuf,
+    pub cpus: u8,
+    pub memory_mib: u32,
+    #[serde(default)]
+    pub envd_version: Option<String>,
+    #[serde(default)]
+    pub image_versions: WindowsImageVersions,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all(serialize = "camelCase"), deny_unknown_fields)]
+pub struct WindowsImageVersions {
+    #[serde(
+        default,
+        alias = "windowsBuild",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub windows_build: Option<String>,
+    #[serde(
+        default,
+        alias = "virtioDrivers",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub virtio_drivers: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stratovirt: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WindowsDiskFormat {
+    #[default]
+    Qcow2,
+    Raw,
+    Overlaybd,
 }
 
 #[derive(Debug, Deserialize, Clone, Config)]

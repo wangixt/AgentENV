@@ -26,10 +26,19 @@ mod user;
 
 const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WindowsVolumeMount {
+    pub serial: String,
+    pub path: String,
+    pub read_only: bool,
+}
+
 // Bootstrap addresses can be reused across sandbox runtime generations. Do not
 // retain connections that may belong to the previous VM assigned the same IP.
 static ENVD_BOOTSTRAP_HTTP_CLIENT: LazyLock<Client> = LazyLock::new(|| {
     Client::builder()
+        .no_proxy()
         .pool_max_idle_per_host(0)
         .build()
         .expect("build envd bootstrap HTTP client")
@@ -178,6 +187,74 @@ impl EnvdInstance {
         };
         self.post_init(env_vars, default_workdir, default_user)
             .await
+    }
+
+    pub(crate) async fn init_windows(
+        &self,
+        bootstrap_address: std::net::SocketAddrV4,
+        sandbox_id: crate::types::SandboxId,
+        env_vars: Option<&HashMap<String, String>>,
+        volumes: &[WindowsVolumeMount],
+        deadline: Duration,
+    ) -> Result<()> {
+        let token = self
+            .access_token
+            .as_ref()
+            .context("Windows envd requires a sandbox access token")?;
+        let started = std::time::Instant::now();
+        let body = serde_json::json!({
+            "sandboxId": sandbox_id.to_string(),
+            "accessToken": token.expose(),
+            "envVars": env_vars,
+            "volumes": volumes,
+        });
+        tokio::time::timeout(deadline, async {
+            loop {
+                let request = ENVD_BOOTSTRAP_HTTP_CLIENT
+                    .post(format!("http://{bootstrap_address}/init"))
+                    .json(&body)
+                    .timeout(if volumes.is_empty() {
+                        HEALTH_PROBE_TIMEOUT
+                    } else {
+                        Duration::from_secs(70)
+                    });
+                if let Ok(reply) = request.send().await {
+                    let status = reply.status();
+                    if status == envd::reqwest::StatusCode::NO_CONTENT {
+                        return Ok(());
+                    }
+                    if reply.content_length().is_some_and(|length| length <= 8192) {
+                        if let Ok(error) = reply.json::<serde_json::Value>().await {
+                            if let Some(message) = error["message"].as_str() {
+                                anyhow::bail!(
+                                    "Windows envd bootstrap returned {status}: {message}"
+                                );
+                            }
+                        }
+                    }
+                    anyhow::bail!("Windows envd bootstrap returned {status}");
+                }
+                sleep(Duration::from_millis(250)).await;
+            }
+        })
+        .await
+        .context("timed out waiting for the Windows envd bootstrap listener")??;
+        tokio::time::timeout(deadline.saturating_sub(started.elapsed()), async {
+            loop {
+                let response = ENVD_BOOTSTRAP_HTTP_CLIENT
+                    .get(format!("{}/health", self.config.base_path))
+                    .header("X-Access-Token", token.expose())
+                    .timeout(HEALTH_PROBE_TIMEOUT)
+                    .send()
+                    .await;
+                if response.is_ok_and(|reply| reply.status().is_success()) {
+                    return;
+                }
+                sleep(Duration::from_millis(250)).await;
+            }
+        })
+        .await
+        .context("authenticate to the initialized Windows envd")
     }
 
     async fn post_init(
@@ -374,6 +451,44 @@ mod tests {
     ) -> StatusCode {
         sender.send((headers, body)).await.unwrap();
         StatusCode::NO_CONTENT
+    }
+
+    #[tokio::test]
+    async fn windows_bootstrap_authenticates_the_health_check() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let std::net::SocketAddr::V4(address) = listener.local_addr()? else {
+            unreachable!();
+        };
+        let id = crate::types::SandboxId::new();
+        let token = crate::sandbox::SandboxAccessTokenGenerator::new("windows-bootstrap-test")?
+            .generate(id);
+        let health_token = token.clone();
+        let (sender, mut receiver) = mpsc::channel(1);
+        let app = Router::new()
+            .route("/init", post(capture_init_request))
+            .route(
+                "/health",
+                get(move |headers: HeaderMap| async move {
+                    if headers
+                        .get("x-access-token")
+                        .is_some_and(|value| value == health_token.expose())
+                    {
+                        StatusCode::NO_CONTENT
+                    } else {
+                        StatusCode::UNAUTHORIZED
+                    }
+                }),
+            )
+            .with_state(sender);
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let envd = EnvdInstance::new(format!("http://{address}"), Some(token.clone()));
+        envd.init_windows(address, id, None, &[], Duration::from_secs(3))
+            .await?;
+        let (_, request) = receiver.recv().await.context("missing bootstrap request")?;
+        assert_eq!(request["sandboxId"], id.to_string());
+        assert_eq!(request["accessToken"], token.expose());
+        server.abort();
+        Ok(())
     }
 
     #[tokio::test]

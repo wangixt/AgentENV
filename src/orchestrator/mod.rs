@@ -40,6 +40,7 @@ pub enum SandboxOperation {
     Fork,
     UpdateNetwork,
     PatchCustomExtensionParams,
+    ConnectConsole,
     Stop,
 }
 

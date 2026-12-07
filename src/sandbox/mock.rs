@@ -464,6 +464,18 @@ impl SandboxBackendFactory for MockBackendFactory {
         )))
     }
 
+    fn build_windows(
+        &self,
+        _spec: super::stratovirt::WindowsSandboxBuildSpec,
+        _launch_config: SandboxLaunchConfig,
+    ) -> Result<Box<dyn SandboxBackend>> {
+        self.behavior.apply_sync(MockOperation::Build)?;
+        Ok(Box::new(MockSandboxBackend::new_with_host_ip(
+            Arc::clone(&self.behavior),
+            self.host_ip,
+        )))
+    }
+
     fn build_from_snapshot(
         &self,
         _snapshot: &RunnableSnapshot,

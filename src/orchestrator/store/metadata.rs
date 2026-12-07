@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::orchestrator::SandboxState;
 use crate::sandbox::CustomExtensionParams;
-use crate::sandbox::{PausedSandboxState, SandboxNetworkPolicy};
+use crate::sandbox::{PausedSandboxState, SandboxBackendKind, SandboxNetworkPolicy};
 use crate::snapshot::{CommandContext, SnapshotRuntimeVersions, StartupCommand};
 use crate::types::{ImageConfigs, SandboxId, SandboxResources};
 use crate::virtualization::VirtualizationMode;
@@ -52,6 +52,8 @@ pub struct SandboxMetadata {
     /// Virtualization mode used by this sandbox for its entire lifecycle.
     #[serde(default)]
     pub virtualization_mode: VirtualizationMode,
+    #[serde(default)]
+    pub backend: SandboxBackendKind,
     pub runtime_versions: SnapshotRuntimeVersions,
     pub resources: SandboxResources,
     pub context: CommandContext,
@@ -94,6 +96,7 @@ impl Default for SandboxMetadata {
             paused_retention_deadline: None,
             auto_resume: false,
             virtualization_mode: VirtualizationMode::default(),
+            backend: SandboxBackendKind::default(),
             runtime_versions: SnapshotRuntimeVersions::new(
                 "unknown".to_string(),
                 "unknown".to_string(),

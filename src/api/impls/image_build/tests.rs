@@ -11,7 +11,7 @@ pub(crate) async fn test_api(
         cfg::AppConfig,
         image::ImageResolver,
         orchestrator::{FileBackedSandboxPersister, InMemoryMetadataStore, Orchestrator},
-        sandbox::FirecrackerSandboxFactory,
+        sandbox::NodeSandboxFactory,
         snapshot::backends::{PosixFsBackend, PosixFsBackendConfig},
         snapshot::{mock::write_mock_built_artifacts, SnapshotManager, SnapshotPublishMetadata},
         template::TemplateBuilder,
@@ -35,7 +35,7 @@ pub(crate) async fn test_api(
     let record = manager.publish(metadata, manifest, None).await?;
     let orchestrator = Orchestrator::new(
         InMemoryMetadataStore::new(),
-        FirecrackerSandboxFactory::new(),
+        NodeSandboxFactory::default(),
         FileBackedSandboxPersister::new_for_test(root.path().join("sandboxes")),
     )
     .await?;
@@ -70,6 +70,7 @@ async fn cache_volume(api: &ApiImpl, name: &str, mode: VolumeMode, owner: &str) 
             id: id.clone(),
             name: name.into(),
             mode,
+            filesystem: Default::default(),
             size_mb: 1024,
             status: VolumeStatus::Ready,
             reserved_by_sandbox_id: (mode == VolumeMode::Exclusive).then(|| owner.into()),

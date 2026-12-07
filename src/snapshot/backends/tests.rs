@@ -501,6 +501,7 @@ async fn resolve_rejects_missing_artifact_paths() {
         disk_publications: Vec::new(),
         custom_extension_params: None,
         memory_startup: None,
+        windows: None,
     };
     let snapshot = Arc::new(ready_record(metadata, committed));
 
@@ -558,6 +559,7 @@ async fn resolve_materializes_runtime_image_config_from_rootfs_layers() {
         disk_publications: Vec::new(),
         custom_extension_params: None,
         memory_startup: None,
+        windows: None,
     };
     let snapshot = Arc::new(ready_record(metadata, committed));
 

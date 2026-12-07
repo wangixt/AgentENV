@@ -5,6 +5,14 @@ This document describes the public sandbox API, the global `ConfigManager` under
 `AgentENV/tests/integration/process.rs`, `AgentENV/tests/integration/snapshot.rs`, and
 `AgentENV/tests/integration/orchestrator.rs` validate.
 
+## Windows ARM64 API to VMM sequence
+
+The sequence follows the single-node HTTP path exercised in the Phase 1 tests.
+The numbered callouts identify the StratoVirt integration changes.
+[Sequence diagram and source map](stratovirt-windows-design.md#从-api-到-vmm-的时序)
+
+{{#include stratovirt-windows-design.md:windows-api-vmm-sequence}}
+
 ## Cold-boot CPU policy
 
 On x86_64 KVM, every cold boot (including image-based template builds) clears
@@ -739,3 +747,101 @@ set `AENV_BENCH_FULL=1` for Criterion. `AENV_BENCH_CONCURRENCY` defaults to twic
 the available CPU parallelism, up to 50. A failed operation fails the batch;
 the benchmark attempts to stop any remaining sandboxes and reports cleanup
 errors.
+
+## 7) Windows ARM64 Startup Performance
+
+The 2026-12-07 test ran on a Kunpeng 920-7260 host with openEuler 24.03 LTS SP3
+and StratoVirt 2.6.0. The Windows 11 Pro ARM64 26H2 guest (build `26300.9457`)
+booted offline from a copy of its 200 GiB QCOW2 disk and AAVMF UEFI variables,
+using 8 vCPUs and 8192 MiB of RAM. The host used its normal page cache.
+[Windows VM design and firmware configuration](stratovirt-windows-design.md)
+
+After one warm-up, the test ran five consecutive guest cold boots. Each run
+started a new `server windows` process after Windows completed `shutdown /s /t 0`
+and StratoVirt exited. The host measured elapsed time from starting that process
+to QMP reporting running vCPUs, to the first VNC frame showing the Windows sign-in
+screen, and to the first frame showing the desktop taskbar after automated sign-in.
+The desktop total includes about 4.8 seconds to type and submit the password.
+The last column starts at password submission.
+
+| Run | QMP ready (s) | Windows sign-in screen (s) | Desktop (s) | Password submission to desktop (s) |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 0.102 | 19.427 | 35.325 | 9.624 |
+| 2 | 0.092 | 20.026 | 37.017 | 11.016 |
+| 3 | 0.093 | 19.904 | 37.127 | 11.280 |
+| 4 | 0.095 | 19.853 | 35.441 | 9.657 |
+| 5 | 0.092 | 18.453 | 34.538 | 10.111 |
+| Median | 0.093 | 19.853 | 35.441 | 10.111 |
+| Range | 0.092–0.102 | 18.453–20.026 | 34.538–37.127 | 9.624–11.280 |
+
+## 8) Windows ARM64 Phase 1 API Validation
+
+On 2026-12-07, the native AgentENV HTTP server ran on a Kunpeng 920-7260 host
+with openEuler 24.03 LTS SP3 and StratoVirt 2.6.0. Each Windows 11 Pro ARM64
+26H2 instance (build `26300.9457`) booted with 8 vCPUs and 8192 MiB of RAM
+from a copy of the same 200 GiB QCOW2 template and its AAVMF UEFI variables.
+The template included the NetKVM driver and the Windows readiness task.
+The API server and HTTP egress target ran in isolated network namespaces.
+[Single-node API setup](../deployment/stratovirt-windows.md#single-node-sandbox-api)
+
+The client timed each create request through the immediate status check. All
+three creates returned HTTP 201, and `GET /sandboxes/{id}` reported `running`.
+The create path includes copying and flushing the template disk, booting
+StratoVirt, obtaining a DHCP lease, and receiving the guest readiness response.
+The guest probe deadline is 180 seconds after QMP becomes ready.
+
+| Run | Create endpoint | Create and status check (s) | Template copy and flush (s) | QMP ready to guest ready (s) |
+| --- | --- | ---: | ---: | ---: |
+| Single | `POST /sandboxes` | 101.94 | 59.30 | 42.52 |
+| Concurrent A | `POST /sandboxes` | 124.34 | 95.83 | 28.45 |
+| Concurrent B | `POST /v2/sandboxes` | 126.06 | 95.73 | 30.24 |
+
+| Acceptance check | Observed result |
+| --- | --- |
+| Instance isolation | The concurrent sandboxes had distinct IDs, network namespaces, system disk files, and UEFI variable files. |
+| Console and authentication | The API-authenticated WebSocket at `/sandboxes/{id}/vnc` reached each Windows desktop. An upgrade without an API key returned HTTP 401. |
+| DHCP and egress policy | Windows obtained a DHCP lease and responded to the readiness probe. With egress allowed, the Windows client received HTTP 200 from the isolated test server. With egress disabled, its connection to the same server timed out. |
+| Explicit deletion and expiry | `DELETE /sandboxes/{id}` returned HTTP 204 after about 32 seconds. A separate sandbox was removed after its TTL was set to one second through the API. Subsequent status checks returned HTTP 404. |
+| Failed launch rollback | Invalid firmware caused a QMP readiness timeout and returned HTTP 500. The final resource audit confirmed that the test released its VMM and DHCP processes, network slots, QMP sockets, and instance directories. |
+
+## 9) Windows ARM64 Platform Integration
+
+On 2026-12-08, isolated AgentENV API services on the same Kunpeng host tested
+Windows 11 Pro ARM64 build `26300.9457` with StratoVirt 2.6.0
+(`bc613bdeeda50a993495b94b3c1e5513750dba16`). Each test sandbox had 8 vCPUs,
+8192 MiB of RAM, and its own node network slot. The tests used E2B Python SDK
+2.20.0 through the AgentENV node API.
+[Windows test setup](../deployment/stratovirt-windows.md)
+
+| Acceptance check | Observed result |
+| --- | --- |
+| Windows envd | SDK commands ran PowerShell and returned the expected stdout, stderr and exit status `7`. SDK directory creation, upload and download succeeded. |
+| Generalizing a template | On a separate test copy, Windows completed Sysprep generalization and issued a clean KVM shutdown. The next boot reached the country or region selection screen in Windows OOBE. |
+| Published Windows template | The node published a QCOW2 template in 84.27 seconds and an OverlayBD template in 79.19 seconds. The SDK created a sandbox from the published OverlayBD template ID and read its instance ID from PowerShell. |
+| Mixed-node scheduling | Gateway and Scheduler tests verified catalog-derived requirements, selection of the compatible ARM64 worker, and an unavailable response for a mismatched CPU profile or unregistered node-local template. |
+| Writable system disk and NTFS attachment | Windows booted from an OverlayBD/ublk system disk and the SDK wrote files to the private root layer and a 64 MiB NTFS volume. The API rejected a second exclusive writer with HTTP 409. The volume layer was published after Windows shut down. A new sandbox read the NTFS file after reattachment, and its system disk had no file from the first sandbox's private layer. The volume API returned 204 on deletion. |
+| Read-only NTFS volume | Windows reported write-protected media when an untouched `mkntfs` volume was presented read-only. A read-only volume created from a Windows-initialized and cleanly detached source mounted successfully. The SDK read the source marker and the guest rejected a write to the volume. The final API returned 400 when `fromVolume` was absent. |
+| Local pause and resume | `POST /sandboxes/{id}/pause` returned 204 in 172.28 seconds. Connect restored the same sandbox ID in about 135.55 seconds. The PowerShell PID, a variable held in memory, stdin delivery, and a file written before pause all survived. |
+| Pause with an NTFS volume | A QCOW2 sandbox with a mounted NTFS volume paused in 185.04 seconds. Connect restored both the active PowerShell process and the file on the attached NTFS volume. The same process accepted stdin after restore. The volume lease was released on deletion. |
+| Published memory snapshot | `POST /sandboxes/{id}/snapshots` returned 201 in 144.50 seconds. The source and a new sandbox created from the returned snapshot ID both resumed the waiting PowerShell process. They accepted different stdin values, preserved the pre-capture file, and reported distinct sandbox IDs. A write on the clone stayed isolated. |
+| Clean shutdown and cold restore | `POST /sandboxes/{id}/disk-snapshots` returned 201 in 220.34 seconds. The source cold booted and read its marker. A cold-booted sandbox with a new ID read the same marker from the published disk snapshot. |
+
+The QCOW2 SDK creation took 110.75 seconds. The node spent 51.76 seconds
+copying and flushing the template and 58.70 seconds reaching authenticated envd
+readiness. The first OverlayBD run with an attached NTFS volume took 80.29
+seconds from QMP startup to envd readiness. QCOW2 pause and resume included
+copying a system disk file of about 20 GiB and preserving the UEFI variable
+disk. Of the 135.55 seconds to resume, 131.03 seconds were spent on the disk
+copy and writeback. These are individual observations from the isolated test
+services.
+
+The first NTFS detach attempt reached the ACPI shutdown deadline at the
+sign-in screen. The test was repeated with shutdown requested through Windows
+envd. That run completed NTFS writeback, published the volume layers, and
+released the lease for reattachment.
+
+The StratoVirt QMP probe produced an 8,657,055,744-byte memory file and a
+308,089-byte device state file. QMP `cont` remained unanswered after file
+migration. Launching a new StratoVirt process with `-incoming file:` restored
+the Windows sign-in screen. The API uses this restore path for captured
+memory. [Checkpoint implementation](stratovirt-windows-design.md#windows-检查点)

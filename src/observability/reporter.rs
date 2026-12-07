@@ -393,6 +393,7 @@ impl ObservabilityReporter {
                 cpu_model_name: snapshot.machine_info.cpu_model_name,
                 cpu_architecture: snapshot.machine_info.cpu_architecture,
                 cpu_config_json: snapshot.machine_info.cpu_config_json.unwrap_or_default(),
+                stratovirt: snapshot.machine_info.stratovirt,
             }),
             snapshot: Some(scheduler::NodeSnapshot {
                 status: scheduler::NodeStatus::Ready.into(),

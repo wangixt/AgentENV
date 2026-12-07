@@ -427,6 +427,16 @@ Custom extension service configuration. When `url` is unset, the integration is 
 | `url` | string | unset | HTTP base URL of the custom extension service. When set, AgentENV invokes sandbox lifecycle hooks under `POST {url}/sandbox-hook/*`. |
 | `timeout_ms` | integer | `5000` | Timeout for each custom extension HTTP call, in milliseconds. |
 
+## `[stratovirt]`
+
+Optional StratoVirt configuration for Windows ARM64 workers. Leaving the table out disables this backend.
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `binary` | path | required | StratoVirt executable built with VNC support. |
+| `firmware_compatibility` | array of paths | `[]` | Firmware files accepted for scheduling repository-backed Windows images, in addition to the firmware registered in local templates. |
+| `templates` | table | empty | Local templates keyed by template ID. Set `disk`, `firmware`, `uefi_vars`, `cpus` and `memory_mib` for each template. `disk_format` defaults to `qcow2` and also accepts `raw` or `overlaybd`. Set `envd_version` when the Windows envd startup task is installed. Optional `image_versions.windows_build` and `image_versions.virtio_drivers` describe the source image. |
+
 ## `[snapshot]`
 
 Snapshot storage/build configuration.

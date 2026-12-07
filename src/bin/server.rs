@@ -7,12 +7,13 @@ use agentenv::image::ImageResolver;
 use agentenv::observability::{ObservabilityReporter, ObservabilityService};
 use agentenv::orchestrator::Orchestrator;
 use agentenv::overlaybd::OverlaybdP2pRuntime;
-use agentenv::sandbox::{FirecrackerPool, FirecrackerSandboxFactory, UblkDeviceManager};
+use agentenv::sandbox::stratovirt::WindowsVmConfig;
+use agentenv::sandbox::{FirecrackerPool, NodeSandboxFactory, UblkDeviceManager};
 use agentenv::snapshot::{store_image_layers, SnapshotManager};
 use agentenv::template::TemplateBuilder;
 use agentenv::volume::{VolumeLimits, VolumeManager};
 use axum::serve::ListenerExt;
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use tokio::sync::oneshot;
 use tracing::{info, warn};
 
@@ -30,8 +31,11 @@ static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 pub static malloc_conf: &[u8] = b"dirty_decay_ms:1000,muzzy_decay_ms:1000,background_thread:true\0";
 
 #[derive(Debug, Parser)]
-#[command(name = "agentenv server")]
+#[command(name = "agentenv server", args_conflicts_with_subcommands = true)]
 struct ServerCli {
+    #[command(subcommand)]
+    command: Option<ServerCommand>,
+
     /// Run setup/provisioning only, then exit.
     #[arg(long)]
     setup_only: bool,
@@ -53,12 +57,27 @@ struct ServerCli {
     config: Option<std::path::PathBuf>,
 }
 
+#[derive(Debug, Subcommand)]
+enum ServerCommand {
+    /// Run an ARM64 Windows VM with StratoVirt on this host.
+    Windows(Box<WindowsVmConfig>),
+    /// Package a powered-off Windows RAW system disk for OverlayBD.
+    WindowsOverlaybd(agentenv::sandbox::stratovirt::WindowsOverlaybdConfig),
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     agentenv::logging::init();
-    agentenv_observability::init_prometheus_recorder()?;
 
     let cli = ServerCli::parse();
+    if let Some(command) = cli.command {
+        return match command {
+            ServerCommand::Windows(vm) => vm.run(shutdown_signal()).await,
+            ServerCommand::WindowsOverlaybd(image) => image.run().await,
+        };
+    }
+
+    agentenv_observability::init_prometheus_recorder()?;
     let config_manager = if let Some(config_path) = cli.config.as_deref() {
         agentenv::cfg::ConfigManager::init_global_from_path(config_path)?
     } else {
@@ -129,7 +148,7 @@ async fn main() -> anyhow::Result<()> {
         )
         .await?,
     );
-    let factory = FirecrackerSandboxFactory::with_cpu_config(Arc::clone(&cluster_cpu_arc));
+    let factory = NodeSandboxFactory::with_cpu_config(Arc::clone(&cluster_cpu_arc));
     let orchestrator = Orchestrator::with_file_backed_store_factory_and_volumes(
         factory,
         Arc::clone(&volume_manager),

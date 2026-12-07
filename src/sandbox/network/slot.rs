@@ -1,7 +1,7 @@
 use std::fs::{self, File};
 use std::net::{IpAddr, Ipv4Addr};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, OnceLock};
 use std::thread;
@@ -445,6 +445,73 @@ impl Slot {
 
     pub(crate) fn namespace_path(&self) -> std::path::PathBuf {
         self.netns_dir.join(&self.namespace_id)
+    }
+
+    /// Start DHCP for the one guest address assigned to this slot. The lease
+    /// must be destroyed on release so a Linux guest cannot inherit the rule.
+    pub(crate) async fn start_dhcp(&self, log: &Path) -> Result<tokio::process::Child> {
+        use crate::privileges::{
+            spawn_tokio_command_in_netns, CAP_NET_ADMIN, CAP_NET_BIND_SERVICE, CAP_NET_RAW,
+        };
+
+        let netns = self.namespace_path();
+        // Initial DHCP packets have no source address. Allow just the local
+        // broadcast before the guest address anti-spoofing rule.
+        let mut allow = tokio::process::Command::new("iptables");
+        allow.args([
+            "-w",
+            "-t",
+            "raw",
+            "-I",
+            "PREROUTING",
+            "-i",
+            "tap0",
+            "-s",
+            "0.0.0.0/32",
+            "-d",
+            "255.255.255.255/32",
+            "-p",
+            "udp",
+            "--sport",
+            "68",
+            "--dport",
+            "67",
+            "-j",
+            "ACCEPT",
+        ]);
+        let mut rule = spawn_tokio_command_in_netns(allow, &[CAP_NET_ADMIN], &netns).await?;
+        anyhow::ensure!(
+            rule.wait().await?.success(),
+            "failed to allow slot DHCP broadcasts"
+        );
+
+        let ip = self.address_plan.vm_ip();
+        let gateway = self.address_plan.tap_ip();
+        let mask = self.address_plan.vm_link_mask();
+        let dns = self.guest_dns_server();
+        let mut dhcp = tokio::process::Command::new("dnsmasq");
+        dhcp.args([
+            "--no-daemon",
+            "--conf-file=/dev/null",
+            "--port=0",
+            "--interface=tap0",
+            "--bind-interfaces",
+            "--no-ping",
+            "--leasefile-ro",
+            "--dhcp-authoritative",
+            &format!("--dhcp-range={ip},{ip},{mask},1h"),
+            &format!("--dhcp-option=option:router,{gateway}"),
+            &format!("--dhcp-option=option:dns-server,{dns}"),
+        ])
+        .stdin(std::process::Stdio::null())
+        .stderr(File::create(log)?);
+        spawn_tokio_command_in_netns(
+            dhcp,
+            &[CAP_NET_BIND_SERVICE, CAP_NET_ADMIN, CAP_NET_RAW],
+            &netns,
+        )
+        .await
+        .context("start sandbox DHCP server (dnsmasq)")
     }
 
     pub(crate) fn set_egress_policy(

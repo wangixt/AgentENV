@@ -107,6 +107,12 @@ where
         return proxy::sandbox_not_found_response(sandbox_id);
     }
 
+    if metadata.backend == crate::sandbox::SandboxBackendKind::StratoVirt
+        && target_port == crate::sandbox::stratovirt::WINDOWS_BOOTSTRAP_PORT
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+
     let envd_request = target_port == proxy::effective_envd_port(&metadata);
     let envd_authorized = envd_request
         && metadata.secure

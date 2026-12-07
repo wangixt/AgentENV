@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -110,19 +111,21 @@ func (s *Service) Schedule(_ context.Context, req *schedulerv1.ScheduleRequest) 
 	}()
 
 	hint := req.GetHint()
+	template := hint.GetNewSandbox()
+	runtime := s.templateRuntime(template)
 	var preferredLabels map[string]string
 	if s.affinity != nil {
 		preferredLabels = s.affinity.preferredLabels(hint)
 	}
 
-	rich, eligible := s.eligibleSchedulingNodes(preferredLabels)
+	rich, eligible := s.eligibleSchedulingNodes(preferredLabels, template, runtime)
 	strategy := s.strategy
 	if len(preferredLabels) != 0 {
 		if len(eligible) != 0 {
 			strategy = s.affinity.strategyForLabels(strategy, preferredLabels)
 		} else {
 			// Try all nodes with the same eligibility checks when the preferred group is unavailable.
-			rich, eligible = s.eligibleSchedulingNodes(nil)
+			rich, eligible = s.eligibleSchedulingNodes(nil, template, runtime)
 		}
 	}
 	node, selectErr := strategy.Select(eligible, hint)
@@ -136,6 +139,9 @@ func (s *Service) Schedule(_ context.Context, req *schedulerv1.ScheduleRequest) 
 		)
 		if errors.Is(selectErr, ErrNoNodes) {
 			err = status.Error(codes.Unavailable, "no nodes available")
+			if runtime.GetBackend() == "stratovirt" {
+				err = status.Errorf(codes.Unavailable, "no compatible StratoVirt nodes available for template %q (architecture=%s, mode=%s)", template.GetTemplateId(), runtime.GetArchitecture(), runtime.GetVirtualizationMode())
+			}
 			return nil, err
 		}
 		err = status.Error(codes.Internal, selectErr.Error())
@@ -152,10 +158,33 @@ func (s *Service) Schedule(_ context.Context, req *schedulerv1.ScheduleRequest) 
 	return &schedulerv1.ScheduleResponse{Node: node.Node.ToProto()}, nil
 }
 
-func (s *Service) eligibleSchedulingNodes(labels map[string]string) (candidates, eligible []RichNode) {
+func (s *Service) templateRuntime(request *schedulerv1.NewSandboxHint) *schedulerv1.RuntimeRequirement {
+	if request.GetRuntime() != nil || request.GetTemplateId() == "" {
+		return request.GetRuntime()
+	}
+	// The only endpoint that can describe a node-local template may be down.
+	// Recognize its registration from the most recent node report.
+	for _, node := range s.nodes.ListObserved("", time.Now()) {
+		if slices.Contains(node.GetMachineInfo().GetStratovirt().GetTemplateIds(), request.GetTemplateId()) {
+			return &schedulerv1.RuntimeRequirement{
+				Backend: "stratovirt", Architecture: "aarch64", VirtualizationMode: "kvm", NodeLocal: true,
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Service) eligibleSchedulingNodes(labels map[string]string, request *schedulerv1.NewSandboxHint, runtime *schedulerv1.RuntimeRequirement) (candidates, eligible []RichNode) {
 	discovered := s.nodes.SchedulingCandidates(labels)
 	candidates = make([]RichNode, 0, len(discovered))
+	now := time.Now()
 	for _, node := range discovered {
+		if runtime.GetBackend() == "stratovirt" {
+			observed, _ := s.nodes.GetObserved(node.ID, "", now)
+			if !supportsStratoVirt(observed, request, runtime) {
+				continue
+			}
+		}
 		candidates = append(candidates, RichNode{
 			Node:     node,
 			Snapshot: s.nodes.SchedulingSnapshot(node.ID),
@@ -163,6 +192,20 @@ func (s *Service) eligibleSchedulingNodes(labels map[string]string) (candidates,
 	}
 	candidates = s.filterFreshObservations(candidates)
 	return candidates, FilterByResourceLimit(candidates, s.resourceLimit)
+}
+
+func supportsStratoVirt(node *schedulerv1.ObservedNode, request *schedulerv1.NewSandboxHint, runtime *schedulerv1.RuntimeRequirement) bool {
+	machine := node.GetMachineInfo()
+	capability := machine.GetStratovirt()
+	return node.GetSnapshot().GetStatus() == schedulerv1.NodeStatus_NODE_STATUS_READY &&
+		capability != nil &&
+		machine.GetCpuArchitecture() == runtime.GetArchitecture() &&
+		runtime.GetVirtualizationMode() == "kvm" &&
+		(!runtime.GetNodeLocal() || slices.Contains(capability.GetTemplateIds(), request.GetTemplateId())) &&
+		(!(runtime.GetRequiresUblk() || request.GetAttachVolumes()) || capability.GetUblk()) &&
+		(runtime.GetFirmwareDigest() == "" || slices.Contains(capability.GetFirmwareDigests(), runtime.GetFirmwareDigest())) &&
+		(runtime.GetVmmDigest() == "" || runtime.GetVmmDigest() == capability.GetVmmDigest()) &&
+		(runtime.GetCpuProfile() == "" || runtime.GetCpuProfile() == capability.GetCpuProfile())
 }
 
 // filterFreshObservations applies the fresh-observations-only rule (#259):

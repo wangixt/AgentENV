@@ -155,6 +155,9 @@ impl SnapshotManager {
         let Some(committed) = record.committed.as_ref() else {
             return;
         };
+        if committed.windows.is_some() {
+            return;
+        }
 
         // Prepare the manifest and VM state.
         let manifest_bytes = serde_json::to_vec(manifest).expect("manifest should serialize");

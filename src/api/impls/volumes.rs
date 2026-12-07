@@ -11,8 +11,8 @@ use agentenv_http_server::models;
 
 use crate::sandbox::{normalize_mount_path, ExtraDrive};
 use crate::volume::{
-    VolumeError, VolumeManager, VolumeMode, VolumeRecord, VolumeStatus, DEFAULT_VOLUME_PAGE_SIZE,
-    DEFAULT_VOLUME_SIZE_MB,
+    VolumeError, VolumeFilesystem, VolumeManager, VolumeMode, VolumeRecord, VolumeStatus,
+    DEFAULT_VOLUME_PAGE_SIZE, DEFAULT_VOLUME_SIZE_MB,
 };
 
 use super::ApiImpl;
@@ -22,8 +22,18 @@ pub(super) async fn resolve_volume_mounts(
     mounts: &HashMap<String, String>,
     owner: &str,
 ) -> Result<(Vec<ExtraDrive>, HashMap<String, String>), models::Error> {
+    resolve_volume_mounts_for(manager, mounts, owner, VolumeFilesystem::Ext4).await
+}
+
+pub(super) async fn resolve_volume_mounts_for(
+    manager: &VolumeManager,
+    mounts: &HashMap<String, String>,
+    owner: &str,
+    filesystem: VolumeFilesystem,
+) -> Result<(Vec<ExtraDrive>, HashMap<String, String>), models::Error> {
     let mut reserved = Vec::with_capacity(mounts.len());
-    let result = resolve_volume_mounts_inner(manager, mounts, owner, &mut reserved).await;
+    let result =
+        resolve_volume_mounts_inner(manager, mounts, owner, filesystem, &mut reserved).await;
     if result.is_err() {
         if let Err(error) = manager.replace_owner_for(owner, None, &reserved).await {
             tracing::warn!(%owner, %error, "failed to clean up volume reservations after mount resolution failed");
@@ -36,6 +46,7 @@ async fn resolve_volume_mounts_inner(
     manager: &VolumeManager,
     mounts: &HashMap<String, String>,
     owner: &str,
+    filesystem: VolumeFilesystem,
     reserved: &mut Vec<String>,
 ) -> Result<(Vec<ExtraDrive>, HashMap<String, String>), models::Error> {
     let mut drives = Vec::with_capacity(mounts.len());
@@ -54,6 +65,10 @@ async fn resolve_volume_mounts_inner(
     for (mount_path, reference) in mounts {
         let mount_path = normalize_mount_path(PathBuf::from(mount_path))
             .map_err(|error| ApiImpl::error(400, error.to_string()))?;
+        if filesystem == VolumeFilesystem::Ntfs {
+            crate::sandbox::stratovirt::windows_volume_path(&mount_path)
+                .map_err(|error| ApiImpl::error(400, error.to_string()))?;
+        }
         if normalized_mounts.keys().any(|existing| {
             let existing = PathBuf::from(existing);
             existing.starts_with(&mount_path) || mount_path.starts_with(existing)
@@ -70,6 +85,15 @@ async fn resolve_volume_mounts_inner(
             .get(reference)
             .await
             .map_err(|error| error_response(error).1)?;
+        if volume.filesystem != filesystem {
+            return Err(ApiImpl::error(
+                400,
+                format!(
+                    "volume {} uses {:?}, expected {:?}",
+                    volume.id, volume.filesystem, filesystem
+                ),
+            ));
+        }
         if volume.size_mb > limits.max_size_mb {
             return Err(error_response(VolumeError::SizeLimitExceeded {
                 max_size_mb: limits.max_size_mb,
@@ -150,9 +174,12 @@ pub(super) fn error_response(error: VolumeError) -> (i32, models::Error) {
         | VolumeError::MultipleSources
         | VolumeError::SourceNotFound(_)
         | VolumeError::InvalidSize
+        | VolumeError::InvalidNtfsSize
+        | VolumeError::ReadOnlyNtfsSourceRequired
         | VolumeError::InvalidNextToken
         | VolumeError::InvalidPageLimit
         | VolumeError::SizeLimitExceeded { .. }
+        | VolumeError::FilesystemMismatch
         | VolumeError::SizeMismatch => 400,
         VolumeError::TooManyMountedVolumes { .. } => 400,
         VolumeError::NotFound(_) => 404,

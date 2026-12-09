@@ -25,9 +25,12 @@ use crate::digest::FileDigest;
 use crate::sandbox::backend::{SandboxForkResult, SandboxForkSpecs};
 use crate::sandbox::envd::{EnvdInstance, WindowsVolumeMount};
 use crate::sandbox::extra_drive::{prepare_extra_drives, ExtraDrivePrepareMode};
-use crate::sandbox::firecracker::overlaybd_snapshot::restack_snapshot_overlaybd_device;
+use crate::sandbox::firecracker::overlaybd_snapshot::{
+    restack_snapshot_overlaybd_device, snapshot_runtime_overlaybd_rootfs,
+    stage_overlaybd_snapshot_from_live_runtime,
+};
 use crate::sandbox::network::SlotLease;
-use crate::sandbox::ublk::{OverlaybdRuntimeHandle, UblkDevice};
+use crate::sandbox::ublk::OverlaybdRuntimeHandle;
 use crate::sandbox::{
     CapturedSandboxSnapshot, CustomExtensionParams, EnvdAccessToken, EnvdApi, Executor, ExtraDrive,
     ExtraDriveKind, NetworkManager, PausedSandboxState, RuntimeArtifactSet, SandboxBackend,
@@ -48,6 +51,7 @@ const HEALTH_RESPONSE: &[u8] = b"agentenv-windows-ready\n";
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(180);
 const ORDERLY_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(120);
 const SNAPSHOT_FORMAT_VERSION: u32 = 1;
+const OVERLAYBD_CHECKPOINT_IMAGE: &str = "rootfs/image.json";
 
 /// Seal a powered-off Windows raw system disk into a local OverlayBD lower.
 #[derive(clap::Args, Debug)]
@@ -105,6 +109,7 @@ pub struct WindowsSandboxBuildSpec {
     pub resources: SandboxResources,
     boot: Option<WindowsBootFiles>,
     snapshot: Option<RunnableSnapshot>,
+    local_checkpoint_root: Option<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -181,7 +186,10 @@ impl WindowsPausedState {
         let mut spec = WindowsSandboxBuildSpec::new(
             binary,
             WindowsTemplateConfig {
-                disk: self.root.join(instance_disk_name(self.config.disk_format)),
+                disk: match self.config.disk_format {
+                    WindowsDiskFormat::Overlaybd => self.root.join(OVERLAYBD_CHECKPOINT_IMAGE),
+                    format => self.root.join(instance_disk_name(format)),
+                },
                 disk_format: self.config.disk_format,
                 firmware,
                 uefi_vars: self.root.join("uefi-vars.raw"),
@@ -195,6 +203,8 @@ impl WindowsPausedState {
         canonical_file(&boot.memory)?;
         canonical_file(&boot.state)?;
         spec.boot = Some(boot);
+        spec.local_checkpoint_root =
+            (self.config.disk_format == WindowsDiskFormat::Overlaybd).then(|| self.root.clone());
         Ok(spec)
     }
 
@@ -227,6 +237,10 @@ impl PausedSandboxState for WindowsPausedState {
                 .extra_drives
                 .iter()
                 .map(|drive| drive.image_config_path().to_owned())
+                .chain(
+                    (self.config.disk_format == WindowsDiskFormat::Overlaybd)
+                        .then(|| self.root.join(OVERLAYBD_CHECKPOINT_IMAGE)),
+                )
                 .collect(),
         )
     }
@@ -292,6 +306,7 @@ impl WindowsSandboxBuildSpec {
             template,
             boot: None,
             snapshot: None,
+            local_checkpoint_root: None,
         })
     }
 
@@ -350,7 +365,25 @@ impl WindowsSandboxBuildSpec {
             },
             boot,
             snapshot: Some(snapshot.clone()),
+            local_checkpoint_root: None,
         })
+    }
+
+    async fn overlaybd_disk_for_launch(&self, work_dir: &Path) -> Result<PathBuf> {
+        let Some(root) = &self.local_checkpoint_root else {
+            return Ok(self.template.disk.clone());
+        };
+        let root = root
+            .canonicalize()
+            .context("open Windows checkpoint directory")?;
+        stage_overlaybd_snapshot_from_live_runtime(
+            &self.template.disk,
+            &work_dir.join("rootfs"),
+            None,
+            &[root],
+        )
+        .await
+        .context("adopt Windows checkpoint layers into the instance")
     }
 
     pub async fn import_manifest(&self) -> Result<(SandboxSnapshotManifest, File)> {
@@ -442,7 +475,7 @@ pub(in crate::sandbox) struct WindowsSandbox {
     env_vars: Option<std::collections::HashMap<String, String>>,
     envd: Option<EnvdInstance>,
     vm: Option<WindowsVm>,
-    root_device: Option<UblkDevice>,
+    root_runtime: Option<OverlaybdRuntimeHandle>,
     extra_drives: Vec<ExtraDrive>,
     volumes: Vec<OverlaybdRuntimeHandle>,
     dhcp: Option<Child>,
@@ -486,7 +519,7 @@ impl WindowsSandbox {
             env_vars: launch.env_vars,
             envd: None,
             vm: None,
-            root_device: None,
+            root_runtime: None,
             extra_drives: launch.extra_drives,
             volumes: Vec::new(),
             dhcp: None,
@@ -627,24 +660,35 @@ impl WindowsSandbox {
         })
     }
 
-    async fn copy_disks(&self, root: &Path) -> Result<(PathBuf, WindowsSnapshotArtifacts)> {
+    async fn capture_disks(&self, root: &Path) -> Result<(PathBuf, WindowsSnapshotArtifacts)> {
         let vm = self.config.as_ref().context("Windows VMM config missing")?;
         let firmware = root.join("firmware.raw");
         let uefi_vars = root.join("uefi-vars.raw");
-        let format = match vm.disk_format {
-            DiskFormat::Qcow2 => WindowsDiskFormat::Qcow2,
-            DiskFormat::Raw => WindowsDiskFormat::Raw,
+        let (disk, format) = if let Some(runtime) = &self.root_runtime {
+            let config = snapshot_runtime_overlaybd_rootfs(runtime, &vm.work_dir, root)
+                .await
+                .context("snapshot Windows OverlayBD system disk")?;
+            (config, WindowsDiskFormat::Overlaybd)
+        } else {
+            let format = match vm.disk_format {
+                DiskFormat::Qcow2 => WindowsDiskFormat::Qcow2,
+                DiskFormat::Raw => WindowsDiskFormat::Raw,
+            };
+            let disk = root.join(instance_disk_name(format));
+            let status = tokio::process::Command::new("cp")
+                .args(["--sparse=always", "--reflink=auto", "--"])
+                .arg(&vm.disk)
+                .arg(&disk)
+                .kill_on_drop(true)
+                .status()
+                .await?;
+            ensure!(status.success(), "copy Windows system disk");
+            tokio::fs::File::open(&disk).await?.sync_all().await?;
+            (disk, format)
         };
-        let disk = root.join(instance_disk_name(format));
-        let mut copy = tokio::process::Command::new("cp");
-        copy.args(["--sparse=always", "--reflink=auto", "--"])
-            .arg(&vm.disk)
-            .arg(&disk)
-            .kill_on_drop(true);
-        ensure!(copy.status().await?.success(), "copy Windows system disk");
         tokio::fs::copy(&vm.firmware, &firmware).await?;
         tokio::fs::copy(vm.work_dir.join("uefi-vars.raw"), &uefi_vars).await?;
-        for path in [&disk, &firmware, &uefi_vars] {
+        for path in [&firmware, &uefi_vars] {
             tokio::fs::OpenOptions::new()
                 .read(true)
                 .open(path)
@@ -722,7 +766,7 @@ impl WindowsSandbox {
         self.recovery = recovery;
         let result = async {
             self.extra_drives = self.seal_volumes().await?;
-            let (disk, mut windows) = self.copy_disks(root).await?;
+            let (disk, mut windows) = self.capture_disks(root).await?;
             let state = if let Some(recovery) = &self.recovery {
                 let source = WindowsBootFiles::in_dir(recovery.path());
                 let target = WindowsBootFiles::in_dir(root);
@@ -742,21 +786,38 @@ impl WindowsSandbox {
             } else {
                 PathBuf::new()
             };
-            SandboxSnapshotManifest::for_windows(
-                windows,
-                disk,
-                u64::from(self.spec.resources.disk_size_mib) << 20,
-                state,
-            )
+            SandboxSnapshotManifest::for_windows(windows, disk, self.rootfs_virtual_size(), state)
         }
         .await;
         match result {
             Ok(manifest) => Ok(manifest),
             Err(err) => {
-                self.resume().await.map_err(SandboxCaptureError::terminal)?;
-                Err(SandboxCaptureError::recoverable(err))
+                let err = SandboxCaptureError::from(err);
+                if !err.is_terminal() {
+                    self.resume().await.map_err(SandboxCaptureError::terminal)?;
+                }
+                Err(err)
             }
         }
+    }
+
+    fn rootfs_virtual_size(&self) -> u64 {
+        self.root_runtime
+            .as_ref()
+            .map_or(u64::from(self.spec.resources.disk_size_mib) << 20, |disk| {
+                disk.actual_virtual_size
+            })
+    }
+
+    fn image_artifacts(&self, rootfs: Option<&Path>) -> RuntimeArtifactSet {
+        RuntimeArtifactSet::from_overlaybd_image_configs(
+            self.extra_drives
+                .iter()
+                .map(|drive| drive.image_config_path())
+                .chain(rootfs)
+                .map(Path::to_owned)
+                .collect(),
+        )
     }
 
     async fn publishable_checkpoint(
@@ -809,9 +870,10 @@ impl SandboxBackend for WindowsSandbox {
         .into_parts();
         self.volumes = volumes;
         let disk = if self.spec.template.disk_format == WindowsDiskFormat::Overlaybd {
+            let image_config = self.spec.overlaybd_disk_for_launch(&work_dir).await?;
             let runtime = UblkDeviceManager::global()
                 .create_overlaybd_runtime_device(CreateOverlaybdRuntimeDeviceRequest {
-                    source_image_config: &self.spec.template.disk,
+                    source_image_config: &image_config,
                     global_config: &config.ublk.overlaybd.global_config_path,
                     runtime_dir: &work_dir.join("overlaybd"),
                     read_only: false,
@@ -823,7 +885,11 @@ impl SandboxBackend for WindowsSandbox {
                 .await
                 .context("create Windows OverlayBD system disk")?;
             let path = runtime.device.device_path().to_owned();
-            self.root_device = Some(runtime.device);
+            self.root_runtime = Some(OverlaybdRuntimeHandle {
+                device: runtime.device,
+                image_config_path: runtime.image_config_path,
+                actual_virtual_size: runtime.actual_virtual_size,
+            });
             path
         } else {
             work_dir.join(instance_disk_name(self.spec.template.disk_format))
@@ -1049,6 +1115,18 @@ impl SandboxBackend for WindowsSandbox {
                 spec.template.disk_format = windows.disk_format;
                 spec.template.firmware = windows.firmware.clone();
                 spec.template.uefi_vars = windows.uefi_vars.clone();
+                spec.local_checkpoint_root = if windows.disk_format == WindowsDiskFormat::Overlaybd
+                {
+                    Some(
+                        spec.template
+                            .disk
+                            .parent()
+                            .context("Windows OverlayBD checkpoint has no parent directory")?
+                            .to_owned(),
+                    )
+                } else {
+                    None
+                };
                 spec.boot = Some(WindowsBootFiles {
                     memory: windows.memory_file.clone(),
                     state: manifest.vm_state.path.clone(),
@@ -1098,10 +1176,12 @@ impl SandboxBackend for WindowsSandbox {
         }
         self.vm.take();
         self.recovery.take();
-        if let Some(root) = self.root_device.as_ref() {
-            UblkDeviceManager::global().release_device(root).await?;
+        if let Some(root) = self.root_runtime.as_ref() {
+            UblkDeviceManager::global()
+                .release_device(&root.device)
+                .await?;
         }
-        self.root_device.take();
+        self.root_runtime.take();
         while let Some(runtime) = self.volumes.last() {
             UblkDeviceManager::global()
                 .release_device(&runtime.device)
@@ -1153,21 +1233,20 @@ impl SandboxBackend for WindowsSandbox {
 
     fn runtime_info(&self) -> SandboxRuntimeInfo {
         SandboxRuntimeInfo {
-            rootfs_virtual_size: Some(u64::from(self.spec.resources.disk_size_mib) << 20),
-            runtime_artifacts: self.startup_artifacts(),
+            rootfs_virtual_size: Some(self.rootfs_virtual_size()),
+            runtime_artifacts: self.image_artifacts(
+                self.root_runtime
+                    .as_ref()
+                    .map(|disk| disk.image_config_path.as_path()),
+            ),
         }
     }
 
     fn startup_artifacts(&self) -> RuntimeArtifactSet {
-        let mut paths = self
-            .extra_drives
-            .iter()
-            .map(|drive| drive.image_config_path().to_owned())
-            .collect::<Vec<_>>();
-        if self.spec.template.disk_format == WindowsDiskFormat::Overlaybd {
-            paths.push(self.spec.template.disk.clone());
-        }
-        RuntimeArtifactSet::from_overlaybd_image_configs(paths)
+        self.image_artifacts(
+            (self.spec.template.disk_format == WindowsDiskFormat::Overlaybd)
+                .then_some(self.spec.template.disk.as_path()),
+        )
     }
 
     async fn update_network_policy(&mut self, policy: Option<SandboxNetworkPolicy>) -> Result<()> {

@@ -30,7 +30,7 @@ use super::process_vm_reader::ProcessVmReader;
 use super::sandbox::managed_snapshot_base;
 use crate::cfg::ConfigManager;
 use crate::overlaybd::{compact_layers, create_commit_args, OverlaybdCompactOutput};
-use crate::sandbox::ublk::{UblkDevice, UblkDeviceManager};
+use crate::sandbox::ublk::{OverlaybdRuntimeHandle, UblkDevice, UblkDeviceManager};
 use crate::sandbox::SandboxCaptureError;
 
 /// Base budget of runtime-owned overlaybd snapshot lowers before compaction
@@ -334,10 +334,11 @@ async fn rewrite_live_runtime_config_for_restack(
     Ok(())
 }
 
-pub(super) async fn stage_overlaybd_snapshot_from_live_runtime(
+pub(in crate::sandbox) async fn stage_overlaybd_snapshot_from_live_runtime(
     live_runtime_image_config_path: &Path,
     output_dir: &Path,
     snapshot_layer_path: Option<&Path>,
+    runtime_owned_roots: &[PathBuf],
 ) -> Result<PathBuf> {
     tokio::fs::create_dir_all(output_dir)
         .await
@@ -372,11 +373,12 @@ pub(super) async fn stage_overlaybd_snapshot_from_live_runtime(
         None
     };
 
-    let rewritten_lowers = rewrite_lowers_with_owned_runtime_suffix(
+    let rewritten_lowers = rewrite_lowers_with_runtime_roots(
         image_config.lowers,
         output_dir,
         appended_layer,
         MANAGED_BASE_LAYER_FILE,
+        runtime_owned_roots,
         // Sealed rootfs layers always stay raw; compression happens once at
         // publish time under `[snapshot.publish_compression]`.
         OverlaybdCompactOutput::Raw,
@@ -626,10 +628,45 @@ pub(in crate::sandbox) async fn restack_snapshot_overlaybd_device(
         live_runtime_image_config_path,
         output_dir,
         live_snapshot.snapshot_layer_path(),
+        canonicalized_runtime_owned_roots(),
     )
     .await;
 
     live_snapshot.finish_staging(staged_snapshot)
+}
+
+/// Seal the Windows system-disk upper into the live runtime's directory and
+/// give the checkpoint its own links to the runtime-owned lowers.
+pub(in crate::sandbox) async fn snapshot_runtime_overlaybd_rootfs(
+    runtime: &OverlaybdRuntimeHandle,
+    work_dir: &Path,
+    snapshot_root: &Path,
+) -> Result<PathBuf> {
+    let runtime_root = work_dir.canonicalize()?;
+    let live_dir = runtime
+        .image_config_path
+        .parent()
+        .context("OverlayBD system disk config has no parent directory")?;
+    let layer_name = format!("snapshot-{}.commit", uuid::Uuid::now_v7().simple());
+    capture_live_overlaybd_snapshot(
+        &runtime.device,
+        false,
+        &runtime.image_config_path,
+        live_dir,
+        &layer_name,
+        "rootfs",
+    )
+    .await?;
+
+    // The source can resume if checkpoint staging fails. Its live config
+    // references the sealed layer above rather than files in the checkpoint.
+    stage_overlaybd_snapshot_from_live_runtime(
+        &runtime.image_config_path,
+        &snapshot_root.join("rootfs"),
+        None,
+        &[runtime_root],
+    )
+    .await
 }
 
 pub(super) async fn restack_snapshot_overlaybd_rootfs(
@@ -1171,6 +1208,7 @@ mod tests {
             &live_runtime_image_config_path,
             &output_dir,
             Some(&snapshot_lower),
+            &[],
         )
         .await
         .expect("stage snapshot");
@@ -1181,6 +1219,37 @@ mod tests {
         assert_eq!(PathBuf::from(&latest.file), snapshot_lower);
         assert_eq!(latest.digest, "sha256:descriptor");
         assert_eq!(latest.size, 8);
+    }
+
+    #[tokio::test]
+    async fn staged_overlaybd_config_outlives_runtime_owned_lowers() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let live = tempfile::tempdir_in(root.path())?;
+        let base = root.path().join("base.commit");
+        let delta = live.path().join("delta.commit");
+        let live_config = live.path().join("image.json");
+        fs::write(&base, b"base")?;
+        fs::write(&delta, b"runtime delta")?;
+        let config = ImageConfig {
+            lowers: vec![local_layer_config(&base), local_layer_config(&delta)],
+            ..Default::default()
+        };
+        fs::write(&live_config, serde_json::to_vec(&config)?)?;
+
+        let staged = stage_overlaybd_snapshot_from_live_runtime(
+            &live_config,
+            &root.path().join("checkpoint"),
+            None,
+            &[live.path().canonicalize()?],
+        )
+        .await?;
+        live.close()?;
+
+        let config = overlaybd::config::load_image_config(staged)?;
+        assert_eq!(config.lowers.len(), 2);
+        assert_eq!(Path::new(&config.lowers[0].file), base);
+        assert_eq!(fs::read(&config.lowers[1].file)?, b"runtime delta");
+        Ok(())
     }
 
     #[tokio::test]

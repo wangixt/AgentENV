@@ -11,7 +11,7 @@ AgentENV 在 AArch64 KVM 节点上通过 StratoVirt 运行 Windows 11 ARM64 沙�
 | 模板与调度 | `POST /templates/windows/import` 发布关机的 Windows 模板。`GET /templates/{id}/requirements` 提供调度要求，Scheduler 按节点能力筛选 Windows 实例的运行位置。 |
 | 网络与控制台 | API 实例分配独立网络槽位，Windows 经 NetKVM 获取 DHCP 地址并应用出站策略。`GET /sandboxes/{id}/vnc` 提供鉴权的 RFB WebSocket。 |
 | 系统盘与持久卷 | 系统盘支持 QCOW2、RAW 和 OverlayBD。`POST /volumes/windows` 创建 NTFS 持久卷，创建沙箱时通过 `volumeMounts` 挂载，支持 `exclusive` 和 `ro`。 |
-| 暂停恢复与快照 | `POST /sandboxes/{id}/pause` 持久化运行状态，`POST /v2/sandboxes/{id}/connect` 恢复同一沙箱 ID。`POST /sandboxes/{id}/snapshots` 发布内存快照，`POST /sandboxes/{id}/disk-snapshots` 发布停机磁盘快照。将返回的 `snapshotID` 用作创建请求的 `templateID`，即可启动独立实例。 |
+| 暂停恢复与快照 | `POST /sandboxes/{id}/pause` 持久化运行状态，`POST /v2/sandboxes/{id}/connect` 恢复同一沙箱 ID。`POST /sandboxes/{id}/snapshots` 发布内存快照，`POST /sandboxes/{id}/disk-snapshots` 发布停机磁盘快照。将返回的 `snapshotID` 用作创建请求的 `templateID`，即可启动独立实例。OverlayBD 系统盘的快照保存层关系，恢复时由 ublk 挂载实例的可写视图。 |
 
 `server windows` 是镜像安装和 VMM 调试入口，直接管理一个 StratoVirt 进程。常规 `server --config <path>` 提供模板、代理、卷和生命周期 HTTP API。`server windows-overlaybd` 将关机后的 RAW 系统盘打包为 OverlayBD 基层。 [部署与使用方式](../deployment/stratovirt-windows.md)
 
@@ -88,7 +88,14 @@ sequenceDiagram
     API->>API: ① API 密钥鉴权，解析模板或快照与卷请求
     API->>Orch: ② create_sandbox，按 Windows 后端分派
     Orch->>Win: 创建 sandboxID 和启动配置，执行 start_nowait
-    Win->>Resources: ③ 复制系统盘或创建 OverlayBD 设备，准备 pflash 与 NTFS 卷
+    Win->>Resources: ③ 准备实例的 pflash 文件
+    opt QCOW2 或 RAW 系统盘
+        Win->>Resources: ③ 复制系统盘并写回
+    end
+    Win->>Resources: ③ 准备 NTFS 卷
+    opt OverlayBD 系统盘
+        Win->>Resources: ③ 按模板或快照的层顺序创建私有写层和 ublk 设备
+    end
     Win->>Resources: ④ 分配 netns、veth 和 tap0，启动 dnsmasq
     Win->>VMM: ⑤ 在实例 netns 中启动 virt 机型和 VirtIO 设备
     alt 从模板或磁盘快照启动
@@ -188,7 +195,15 @@ sequenceDiagram
 
 内存捕获先发 QMP `stop`，再发 `migrate file:<目录>`，等 `query-migrate` 报告完成后退出已暂停的 VMM。恢复使用新进程的 `-incoming file:<目录>`，加载 StratoVirt 的 `memory` 和 `state`。实测 VMM 完成文件迁移后，QMP `cont` 曾无响应。源实例恢复使用文件重新加载，客户端随后重连控制台和流式连接。
 
-仓库记录通过 `windows` 元数据标识 Windows 格式。固定产物包括 `windows-firmware.raw` 和 `windows-vars.raw`，系统盘保存为 `windows-disk.img` 或发布模板的 OverlayBD 层引用。捕获运行中的 OverlayBD 系统盘时，检查点复制 RAW 块设备内容。内存快照额外保存 `windows-memory.bin` 和 `vm_state.bin`，并记录迁移格式版本、固件摘要、StratoVirt 二进制摘要和宿主 CPU 配置摘要。节点恢复前复核对应文件与兼容性。 [快照和持久化产物](persistence-artifact-inventory.md)
+仓库记录通过 `windows` 元数据标识 Windows 格式。固定产物包括 `windows-firmware.raw` 和 `windows-vars.raw`。QCOW2 和 RAW 系统盘保存为 `windows-disk.img`，恢复时为实例准备磁盘文件副本。内存快照额外保存 `windows-memory.bin` 和 `vm_state.bin`，并记录迁移格式版本、固件摘要、StratoVirt 二进制摘要和宿主 CPU 配置摘要。节点恢复前复核对应文件与兼容性。 [快照和持久化产物](persistence-artifact-inventory.md)
+
+#### OverlayBD 系统盘分层快照
+
+1. **捕获**。VMM 停止后，AgentENV 让 ublk 封存系统盘当前的增量层，将它加入只读层链，为源实例创建新的写层。
+2. **持久化**。源实例的运行目录持有封存层。检查点也为其中的运行期层建立自己的文件引用，优先使用硬链接，必要时稀疏复制。暂停和同节点派生使用 `rootfs/image.json` 记录层顺序。发布后的快照以 `windows.diskFormat = "overlaybd"` 标识格式，并在仓库记录中保存 `rootfs_layers`。
+3. **恢复**。从暂停记录恢复或直接派生时，AgentENV 在实例工作目录中为检查点的运行期层保存独立的文件引用。从已发布快照创建时，解析器根据仓库记录生成本地层配置。ublk 根据层配置为实例创建独立写层，并通过已有的 VirtIO 块设备接口向 StratoVirt 提供 RAW 磁盘视图。内存快照继续用 `-incoming` 加载来宾状态。
+
+这条路径适用于以 OverlayBD 为系统盘的 Windows 实例新捕获的快照。恢复时直接复用只读层中的系统盘数据，省去启动前的整盘复制和写回。
 
 ## 修改代码
 
@@ -203,14 +218,14 @@ StratoVirt 侧使用验收所用的 2.6.0 `dev` 构建，提交为 `bc613bdeeda5
 | ⑤ | `src/bin/server.rs`、`src/sandbox/stratovirt.rs`、`src/privileges.rs`、`src/cfg.rs` | 注册 `windows` 和 `windows-overlaybd` 子命令，组装 virt、pflash、VirtIO、RAMFB 和 USB 参数，在 netns 中启动 VMM 并通过 QMP 控制。 |
 | ⑥ | `guest/windows-envd/{main,process,files,volumes}.go`、`scripts/windows/install-envd.ps1`、`src/sandbox/envd.rs`、`src/api/impls/auth.rs` | 实现 ARM64 来宾服务、启动任务、私有初始化、认证健康检查及 SDK 进程与文件协议。纯就绪探针使用 `scripts/windows/install-readiness.ps1`。 |
 | ⑦ | `src/api/console.rs`、`src/sandbox/stratovirt/backend.rs` | 提供鉴权 WebSocket，并在实例 netns 中连接 VNC。 |
-| ⑧ | `src/sandbox/stratovirt/backend.rs`、`src/snapshot/types/manifest.rs`、`src/snapshot/{store,resolver}.rs`、`src/repository/layout.rs` | 处理关机、暂停与恢复，复用节点的本地暂停记录，增加 Windows 仓库产物的保存、解析和清理。 |
+| ⑧ | `src/sandbox/stratovirt/backend.rs`、`src/sandbox/firecracker/overlaybd_snapshot.rs`、`src/snapshot/types/manifest.rs`、`src/snapshot/{store,resolver}.rs`、`src/repository/layout.rs` | 处理关机、暂停与恢复。Windows 后端复用 OverlayBD 封层和暂存逻辑保存系统盘层关系，恢复时根据本地检查点或仓库的层配置创建 ublk 设备。 |
 | 调度 | `services/api/proto/scheduler.proto`、`services/gateway/internal/schedule_hint.go`、`services/scheduler/internal/service.go`、`src/observability/{machine,reporter}.rs` | 从模板目录取得运行要求，上报节点能力，对启动与快照派生请求做硬过滤。 |
 
 ## 测试验收
 
 ### 验证环境与结果
 
-2026-12-07 至 12-08 的真机验收在鲲鹏 920-7260 AArch64 KVM 节点的隔离环境完成。宿主运行 openEuler 24.03 LTS SP3，来宾为 Windows 11 Pro ARM64 26H2 `26300.9457`，配置 8 vCPU、8192 MiB 内存，系统盘逻辑容量 200 GiB。平台验证使用 POSIX FS 仓库和 E2B Python SDK 2.20.0，系统盘覆盖 QCOW2 与 OverlayBD。
+2026-12-07 至 12-09 的真机验收在鲲鹏 920-7260 AArch64 KVM 节点的隔离环境完成。宿主运行 openEuler 24.03 LTS SP3，来宾为 Windows 11 Pro ARM64 26H2 `26300.9457`，配置 8 vCPU、8192 MiB 内存，系统盘逻辑容量 200 GiB。平台验证使用 POSIX FS 仓库和 E2B Python SDK 2.20.0，系统盘覆盖 QCOW2 与 OverlayBD。
 
 该宿主报告 `LRCPC=0`，实测使用 Debian AAVMF `2025.02-8+deb13u1` 的 `AAVMF_CODE.no-secboot.fd`。UEFI 根据变量盘中的 `DriverOrder`，在 Windows Boot Manager 前从 EFI 系统分区加载 `undefshim`（`0908d50`）提供的 RCpc 兼容驱动。系统盘和变量盘随镜像一同保存。 [固件兼容配置](../deployment/stratovirt-windows.md#kunpeng-920-cpu-compatibility)
 
@@ -223,8 +238,9 @@ StratoVirt 侧使用验收所用的 2.6.0 `dev` 构建，提交为 `bc613bdeeda5
 | OverlayBD 和 NTFS | 用同一基层启动实例并验证系统写层隔离。独占卷拒绝第二个写者并返回 409。删除后重新挂载可读回卷内文件。Windows 初始化过的源卷派生为只读卷后，原文件可读且写入被拒绝，缺少 `fromVolume` 时返回 400。 |
 | 暂停恢复 | 在实例内启动等待输入的 PowerShell。暂停返回 204，恢复沿用原 ID，原 PID、内存变量和文件均可用，进程继续接收 stdin。带 NTFS 卷的测试同时验证了进程和卷内文件。 |
 | 内存快照与磁盘快照 | 两类发布接口均返回 201。内存快照的新实例与源实例可各自继续运行同一捕获进程，写入彼此隔离。停机快照的源实例和新建实例冷启动后均读回了关机前写入的文件。 |
+| OverlayBD 系统盘分层快照 | AgentENV 服务重启后，原沙箱从分层暂停记录恢复，保留 ID 和 PowerShell 进程。发布的内存和停机磁盘快照分别持有三层和五层系统盘引用，恢复后可读回系统盘和 NTFS 卷的数据。源实例删除后，派生实例仍可读回自己的写入并继续捕获分层快照。 |
 
-本次改动通过原生 ARM64 构建、Rust Clippy 和 1088 项 Rust 单元测试。Gateway、Scheduler 及 Windows envd 的 Go 测试通过，Windows envd 产出了 ARM64 可执行文件。真机快照恢复覆盖同一台宿主，节点间兼容性筛选由混合节点测试覆盖。 [完整测试记录](sandbox-testing.md#9-windows-arm64-platform-integration)
+分层快照改动通过原生 ARM64 构建、Rust Clippy 和 1089 项 Rust 单元测试。平台集成验收中，Gateway、Scheduler 及 Windows envd 的 Go 测试通过，Windows envd 产出了 ARM64 可执行文件。真机快照恢复覆盖同一台宿主，节点间兼容性筛选由混合节点测试覆盖。 [平台集成验收](sandbox-testing.md#9-windows-arm64-platform-integration) [分层快照验收](sandbox-testing.md#11-windows-overlaybd-system-disk-snapshot-validation)
 
 ### 实测耗时
 
@@ -234,9 +250,19 @@ StratoVirt 侧使用验收所用的 2.6.0 `dev` 构建，提交为 `bc613bdeeda5
 | 节点 API 创建 Windows 沙箱 | 单个 101.94 秒，并发 124.34 / 126.06 秒 | TCP 探针模板。包含磁盘复制、写回、启动和确认实例状态。 |
 | E2B SDK 创建 Windows 沙箱 | 110.75 秒 | QCOW2 模板，共 51.76 秒复制写回，58.70 秒等待来宾服务就绪。 |
 | OverlayBD 系统盘并挂载 NTFS | 80.29 秒 | 从 QMP 启动到 envd 就绪的单次观察。 |
-| 暂停与原节点恢复 | 暂停 172.28 秒，恢复约 135.55 秒 | QCOW2 运行实例。恢复中的磁盘复制和写回占 131.03 秒。 |
-| 带 NTFS 卷的暂停 | 185.04 秒 | QCOW2 系统盘、NTFS 卷、内存和设备状态。 |
-| 发布内存快照 | 144.50 秒 | 包含捕获、源 VMM 恢复和仓库发布。 |
-| 发布停机磁盘快照 | 220.34 秒 | 包含 Windows 正常关机、产物捕获、源实例冷启动和仓库发布。 |
 
-单机 VNC 登录、节点 API 就绪和 SDK 命令可用的计时终点各有定义。部署的请求超时需覆盖对应路径上的磁盘复制、来宾启动或产物发布。 [启动测试口径](sandbox-testing.md#7-windows-arm64-startup-performance) [平台集成测试口径](sandbox-testing.md#9-windows-arm64-platform-integration)
+单机 VNC 登录、节点 API 就绪和 SDK 命令可用的计时终点各有定义。 [启动测试口径](sandbox-testing.md#7-windows-arm64-startup-performance)
+
+快照耗时从节点网络命名空间内发出 API 请求计至收到完整响应。2026-12-08 的 QCOW2 数据为三轮无卷测试的中位数，2026-12-09 的 OverlayBD 数据来自挂载一个 64 MiB NTFS 卷的单次测试。OverlayBD 的同 ID 恢复请求在 AgentENV 服务重启后发出，计时从恢复请求开始。
+
+| 操作 | QCOW2 三轮中位数（秒） | OverlayBD 单次（秒） |
+| --- | ---: | ---: |
+| 暂停 | 77.76 | 22.587 |
+| 恢复同一沙箱 | 54.49 | 0.935 |
+| 发布内存快照 | 94.52 | 22.025 |
+| 从已发布内存快照创建 | 68.40 | 1.099 |
+| 派生一个子实例 | — | 23.060 |
+| 发布停机磁盘快照 | 111.38 | 38.509 |
+| 从已发布磁盘快照冷启动 | 92.96 | 31.546 |
+
+从 QCOW2 内存快照创建实例时，磁盘复制和写回耗时的中位数为 67.92 秒。快照发布耗时包含仓库提交，以及源实例恢复运行或冷启动。 [QCOW2 复测口径](sandbox-testing.md#10-windows-arm64-snapshot-performance-retest) [OverlayBD 测试口径](sandbox-testing.md#11-windows-overlaybd-system-disk-snapshot-validation)

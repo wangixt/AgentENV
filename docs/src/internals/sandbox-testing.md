@@ -845,3 +845,93 @@ The StratoVirt QMP probe produced an 8,657,055,744-byte memory file and a
 migration. Launching a new StratoVirt process with `-incoming file:` restored
 the Windows sign-in screen. The API uses this restore path for captured
 memory. [Checkpoint implementation](stratovirt-windows-design.md#windows-检查点)
+
+## 10) Windows ARM64 Snapshot Performance Retest
+
+On 2026-12-08, an isolated node API on the Kunpeng 920-7260 host repeated
+the checkpoint tests using the native AgentENV debug build and the
+StratoVirt release build. Windows 11 Pro ARM64 build `26300.9457` ran on
+StratoVirt 2.6.0 (`bc613bde`) with 8 vCPUs, 8192 MiB of RAM, and a 200 GiB
+QCOW2 system disk. The runs used the same source sandbox, an empty
+persistent-volume layout, and a POSIX FS repository on the same filesystem
+as the capture directory. The host used normal filesystem caching. The
+three rounds ran serially through the node API.
+
+Each sample starts when an HTTP request is sent from the node's network
+namespace and ends after reading its response. Snapshot publication includes
+capture, return of the source sandbox to service, and repository commit.
+Restore time includes disk preparation and guest readiness. The initial
+source boot, SDK verification, and cleanup fall outside these samples.
+
+| Operation | Round 1 (s) | Round 2 (s) | Round 3 (s) | Median (s) | Previous single test (s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Pause | 77.76 | 77.59 | 81.81 | 77.76 | 172.28 |
+| Resume the same sandbox | 55.17 | 53.48 | 54.49 | 54.49 | 135.55 |
+| Publish a memory snapshot | 94.52 | 89.16 | 96.99 | 94.52 | 144.50 |
+| Create from a published memory snapshot | 54.60 | 68.40 | 145.53 | 68.40 | — |
+| Publish a cold disk snapshot | 102.73 | 132.23 | 111.38 | 111.38 | 220.34 |
+| Create from a published cold disk snapshot | 92.96 | 82.16 | 157.28 | 92.96 | — |
+
+Across all three rounds, pause and resume kept the sandbox ID, the live
+PowerShell PID, the in-memory marker and stdin delivery. The memory snapshot
+restored those process properties in a new sandbox and isolated its file
+writes. Both the source and the cold-started clone read back the disk
+checkpoint marker. Verification used E2B Python SDK 2.20.0.
+
+| Restore path | Median disk copy and flush (s) | Median QMP and envd readiness checks (s) |
+| --- | ---: | ---: |
+| Resume the same sandbox | 54.22 | 0.14 |
+| Create from a published memory snapshot | 67.92 | 0.33 |
+| Create from a published cold disk snapshot | 56.84 | 38.67 |
+
+Disk copy and flush dominated both memory restore paths. The longest memory
+snapshot restore took 145.53 seconds, including 145.30 seconds of copy and
+flush and 0.09 seconds for QMP and envd readiness. Across the three memory snapshot restores, the
+total request time outside the copy and flush stage was 0.23–0.58 seconds.
+
+For file-backed system disks, `WindowsSandbox::copy_template` copies and
+synchronizes the system disk before starting the VMM. The checkpoint's memory
+and device state files are passed to StratoVirt via symbolic links. A 1 MiB
+reflink clone probe on the ext4 test filesystem returned `Operation not
+supported`. The build used for this retest exported an OverlayBD system disk
+as a standalone RAW checkpoint. That format uses the file-backed copy path
+during restore.
+
+The median published artifact size was 28.19 GiB for the memory snapshot,
+including an 8.06 GiB memory file, and 20.13 GiB for the cold disk snapshot.
+The POSIX repository can link captured files on the same filesystem. The
+interval from the completed capture log to the HTTP response includes
+repository publication. Its median was 0.19 seconds for memory snapshots and
+0.10 seconds for disk snapshots.
+[Checkpoint implementation](stratovirt-windows-design.md#windows-检查点)
+
+## 11) Windows OverlayBD System Disk Snapshot Validation
+
+On 2026-12-09, the same Kunpeng host and StratoVirt 2.6.0 build ran
+the layered checkpoint tests against an isolated node API. The Windows
+sandbox used 8 vCPUs, 8192 MiB of RAM, a published 200 GiB OverlayBD
+system disk, and a 64 MiB NTFS volume. The POSIX FS repository and its
+layers were local to the node.
+
+| API operation | Time from request to response (s) |
+| --- | ---: |
+| Pause an OverlayBD sandbox | 22.587 |
+| Resume the same sandbox after restarting the node API | 0.935 |
+| Publish a memory snapshot and restore the source | 22.025 |
+| Create a sandbox from the published memory snapshot | 1.099 |
+| Fork one child from a running sandbox | 23.060 |
+| Publish a cold disk snapshot and restart the source | 38.509 |
+| Create a sandbox from the published cold disk snapshot | 31.546 |
+
+The local pause record held a two-layer OverlayBD disk config. The
+committed memory and cold disk snapshots held three and five system-disk
+layer references respectively, along with their NTFS volume snapshots.
+Checks confirmed that both published snapshots used layered system-disk
+artifacts.
+
+After the API restart, the resumed sandbox kept its ID and PowerShell
+process. E2B SDK checks read files from both disks in the source and
+the restored instances and verified independent writes. The forked
+instance kept its data after source deletion and subsequently produced
+a cold snapshot that restored both files in a new sandbox.
+[Checkpoint implementation](stratovirt-windows-design.md#windows-检查点)

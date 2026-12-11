@@ -105,8 +105,9 @@ to 180 seconds after QMP becomes ready.
 The graphical console is binary RFB over WebSocket at
 `/sandboxes/{sandbox_id}/vnc` on the node API. Include the node's `X-API-Key`
 in the upgrade request. A WebSocket-to-TCP bridge can connect a VNC viewer to
-this endpoint. Windows instances use deletion on expiry. Guest-agent commands,
-volumes, pause, and snapshots are later integration stages.
+this endpoint. With `autoPause` set to `false`, the node deletes the instance
+on expiry. The manual validation procedure covers connecting a VNC viewer,
+checking guest egress and restoring a Windows memory snapshot. [Windows manual validation](../internals/stratovirt-windows-design.md#手动验证-windows-沙箱)
 
 ## Windows envd and published templates
 

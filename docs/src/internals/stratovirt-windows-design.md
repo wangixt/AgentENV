@@ -169,7 +169,7 @@ sequenceDiagram
 - **VMM**。AgentENV 使用 StratoVirt `virt` 标准机型和 `host,pmu=on`，以只读固件和私有可写 UEFI 变量盘组成 pflash。系统盘和 NTFS 卷通过 `virtio-blk-pci` 暴露，网卡使用 `virtio-net-pci`。RAMFB 提供显示，xHCI USB 键盘和数位板提供控制台输入，安装介质以只读 USB 存储挂载。`stratovirt.log`、`serial.log` 和每实例 QMP socket 提供宿主侧诊断。 [StratoVirt 构建和启动参数](../deployment/stratovirt-windows.md)
 - **Windows envd**。来宾开机任务以 LocalSystem 运行 Go 服务。服务复用 envd 的 protobuf 定义并提供 ConnectRPC、gRPC 和 HTTP 文件接口。SDK 的 POSIX shell 包装在 Windows 内转换为 PowerShell，默认工作目录为 `C:\workspace`，新进程可读取 `AENV_SANDBOX_ID`。VNC 提供交互桌面。
 - **管理与数据流量**。宿主经交互 IP 和 DNAT 访问来宾管理端口 `37643`，初始化请求只接受配置的 veth 管理网段，沙箱代理会拦截对该端口的访问。命令与文件默认经 `49983` 转发，节点代理和 Windows envd 均校验实例的 `X-Access-Token`。实例 VNC 监听各自 netns 中的 `127.0.0.1:5920`，由节点 API 校验 `X-API-Key` 后转发。
-- **网络隔离**。每个实例的 Windows 拿到 `192.168.255.253/30`，使用各自 netns 内的 TAP 网关。节点以独立的宿主交互 IP 区分实例，`allowInternetAccess` 和 `network` 进入现有出站策略。 [沙箱网络和出站策略](networking.md)
+- **IPv4 网络与出站策略**。每个 API 实例有独立的 netns、veth 和 TAP。Windows 的 NetKVM 网卡经 DHCP 获得 `192.168.255.253/30`、网关 `192.168.255.254` 和节点选定的 DNS 服务器，流量经宿主转发和 NAT 出站。创建请求用 `allow_internet_access` 设置基础出站策略，`network.allowOut` 和 `network.denyOut` 指定目的地。运行中可用 `PUT /sandboxes/{id}/network` 替换出站规则，新连接按更新后的策略处理。独立启动器 `server windows` 通过 `--tap` 接入预先配置的 TAP。 [沙箱网络和出站策略](../concepts/sandboxes/networking.md) [节点网络实现](networking.md)
 
 ### 系统盘与 NTFS 卷
 
@@ -266,3 +266,113 @@ StratoVirt 侧使用验收所用的 2.6.0 `dev` 构建，提交为 `bc613bdeeda5
 | 从已发布磁盘快照冷启动 | 92.96 | 31.546 |
 
 从 QCOW2 内存快照创建实例时，磁盘复制和写回耗时的中位数为 67.92 秒。快照发布耗时包含仓库提交，以及源实例恢复运行或冷启动。 [QCOW2 复测口径](sandbox-testing.md#10-windows-arm64-snapshot-performance-retest) [OverlayBD 测试口径](sandbox-testing.md#11-windows-overlaybd-system-disk-snapshot-validation)
+
+### 手动验证 Windows 沙箱
+
+#### 从 OverlayBD 模板启动
+
+在已配置 KVM、StratoVirt、ublk 和 `dnsmasq` 的 ARM64 节点上，使用包含 `ac2f7d9` 分层捕获改动的 AgentENV。选择已安装 NetKVM 和 Windows envd 的模板，确认源模板的 `disk_format = "overlaybd"`，`disk` 指向 `image.json`。示例中的端口、配置路径和模板名按部署替换。 [模板与节点配置](../deployment/stratovirt-windows.md)
+
+Windows 节点除 `CAP_NET_ADMIN`、`CAP_SYS_ADMIN` 外，还需向 `dnsmasq` 传递 `CAP_NET_BIND_SERVICE` 和 `CAP_NET_RAW`。仓库开发启动脚本和安装脚本生成的 systemd 单元默认提供前两项。使用该单元部署 Windows 时，将后两项加入 `AmbientCapabilities` 和 `CapabilityBoundingSet`。
+
+已有节点 API 时直接使用其地址。需手动启动服务时，使用具备上述权限的运行环境，在节点的 AgentENV 源码目录执行。缺少二进制时先运行 `make build-server`。
+
+```bash
+API_ADDR=127.0.0.1:8000 ./target/debug/server --config /path/to/windows-test.toml
+```
+
+在节点另开 Bash 终端执行以下命令。如果 API 在隔离的网络命名空间内监听回环地址，进入同一命名空间执行。API Key 使用部署提供的值，自动生成的密钥位于节点 `home_path` 下的 `secrets/api-key`。
+
+```bash
+set -o pipefail
+API=http://127.0.0.1:8000
+TEMPLATE=windows-overlaybd
+read -rsp 'AgentENV API key: ' AENV_API_KEY
+echo
+
+api() {
+    curl -sS --fail-with-body --max-time 600 -H "X-API-Key: $AENV_API_KEY" "$@"
+}
+
+start_windows() {
+    jq -nc --arg id "$1" '{templateID:$id, timeout:1800, autoPause:false}' |
+        api -H 'Content-Type: application/json' --data-binary @- \
+            -w '%{stderr}HTTP %{http_code}, %{time_total} s\n' "$API/v2/sandboxes" |
+        jq -er '.sandboxID // empty'
+}
+
+api "$API/templates/$TEMPLATE/requirements" | jq '{backend, requiresUblk}'
+SANDBOX_ID=$(start_windows "$TEMPLATE")
+api "$API/sandboxes/${SANDBOX_ID:?}" | jq '{sandboxID, state}'
+```
+
+该模板应报告 `backend` 为 `stratovirt`、`requiresUblk` 为 `true`。创建返回 HTTP 201，状态为 `running` 表示来宾已就绪。示例设置 30 分钟 TTL，`start_windows` 将本次 API 请求耗时打印到标准错误。
+
+#### 登录 Windows 桌面
+
+在运行 VNC Viewer 的电脑上执行 SSH 转发，将 `user@node` 换成节点登录地址。转发目标使用 SSH 服务所在网络命名空间能够访问的节点 API 地址。
+
+```bash
+ssh -N -L 127.0.0.1:18000:127.0.0.1:8000 user@node
+```
+
+在同一台电脑另开 Bash 终端，输入上一步返回的沙箱 ID 和节点 API Key，再用 `websocat` 将本地 TCP 端口接到带鉴权的 VNC WebSocket。
+
+```bash
+read -rp 'Sandbox ID: ' CONSOLE_ID
+read -rsp 'AgentENV API key: ' AENV_API_KEY
+echo
+websocat -b --no-line --protocol binary --header="X-API-Key: $AENV_API_KEY" \
+    tcp-l:127.0.0.1:15920 "ws://127.0.0.1:18000/sandboxes/$CONSOLE_ID/vnc"
+```
+
+VNC Viewer 连接主机 `127.0.0.1`、端口 `15920`。在桌面打开 PowerShell，运行以下命令并记下输出，保留窗口用于验证内存恢复。
+
+```powershell
+$marker = [guid]::NewGuid().ToString()
+"$PID $marker"
+```
+
+#### 验证来宾网络
+
+在来宾 PowerShell 中检查 DHCP 地址、网关和 DNS。输入一个节点允许直连、预期返回 HTTP 200 的测试 URL，使用域名可同时核对 IPv4 解析。要确认公网访问，选用该部署实际需要访问的公网 HTTPS 地址。
+
+```powershell
+ipconfig /all
+$probe = [uri](Read-Host '测试 URL（含域名）')
+Resolve-DnsName -Name $probe.DnsSafeHost -Type A -DnsOnly
+curl.exe -4 --noproxy '*' --max-time 10 -sS -o NUL -w "%{http_code}\n" $probe.AbsoluteUri
+```
+
+在节点终端对本次创建的沙箱执行以下请求。收到 HTTP 204 后，在来宾中重跑上面的 `curl.exe`，到同一目标的新连接应失败。
+
+```bash
+set_egress() {
+    api -X PUT -H 'Content-Type: application/json' -d "$1" \
+        -w 'HTTP %{http_code}\n' "$API/sandboxes/${SANDBOX_ID:?}/network"
+}
+set_egress '{"allow_internet_access":false}'
+```
+
+随后在节点执行 `set_egress '{}'` 恢复本例创建时的默认策略，再用同一条 `curl.exe` 确认返回 200。节点对指定 DNS 服务器有单独的放行规则，业务出站以新建 HTTP 连接的结果判断。既有真机验收使用隔离网络中的 HTTP 目标。 [真机 DHCP 和出站结果](sandbox-testing.md#8-windows-arm64-phase-1-api-validation)
+
+#### 从内存快照启动并计时
+
+在节点的原 Bash 终端发布源实例的内存快照，再用返回的 `snapshotID` 创建实例。
+
+```bash
+SNAPSHOT_ID=$(api -H 'Content-Type: application/json' -d '{}' \
+    "$API/sandboxes/${SANDBOX_ID:?}/snapshots" | jq -er '.snapshotID // empty')
+RESTORED_ID=$(start_windows "${SNAPSHOT_ID:?}")
+api "$API/sandboxes/${RESTORED_ID:?}" | jq '{sandboxID, state}'
+```
+
+恢复后应看到新的沙箱 ID 和 `running` 状态。这次 `start_windows` 输出的是从已发布内存快照创建实例的耗时。发布期间源 VMM 会重启。停止本机的 `websocat`，用 `RESTORED_ID` 的值重新运行桌面桥接命令，在恢复实例原有的 PowerShell 窗口再次执行 `"$PID $marker"`，核对 PID 和标记均与捕获前一致。 [历史耗时](#实测耗时)
+
+验证结束后，可在节点终端释放本次创建的两个实例和持久快照。
+
+```bash
+api -X DELETE "$API/sandboxes/${RESTORED_ID:?}"
+api -X DELETE "$API/sandboxes/${SANDBOX_ID:?}"
+api -X DELETE "$API/snapshots/${SNAPSHOT_ID:?}"
+```

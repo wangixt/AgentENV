@@ -935,3 +935,5 @@ the restored instances and verified independent writes. The forked
 instance kept its data after source deletion and subsequently produced
 a cold snapshot that restored both files in a new sandbox.
 [Checkpoint implementation](stratovirt-windows-design.md#windows-检查点)
+
+To repeat the node API launch, desktop, egress and memory restore checks, follow the [Windows manual validation procedure](stratovirt-windows-design.md#手动验证-windows-沙箱).

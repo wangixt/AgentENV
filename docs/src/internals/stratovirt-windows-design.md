@@ -244,15 +244,6 @@ StratoVirt 侧使用验收所用的 2.6.0 `dev` 构建，提交为 `bc613bdeeda5
 
 ### 实测耗时
 
-| 测量路径 | 耗时 | 测量范围 |
-| --- | ---: | --- |
-| 单机启动器冷启动 | QMP 0.093 秒、登录 19.85 秒、桌面 35.44 秒 | 五轮中位数。桌面耗时包含输入密码。 |
-| 节点 API 创建 Windows 沙箱 | 单个 101.94 秒，并发 124.34 / 126.06 秒 | TCP 探针模板。包含磁盘复制、写回、启动和确认实例状态。 |
-| E2B SDK 创建 Windows 沙箱 | 110.75 秒 | QCOW2 模板，共 51.76 秒复制写回，58.70 秒等待来宾服务就绪。 |
-| OverlayBD 系统盘并挂载 NTFS | 80.29 秒 | 从 QMP 启动到 envd 就绪的单次观察。 |
-
-单机 VNC 登录、节点 API 就绪和 SDK 命令可用的计时终点各有定义。 [启动测试口径](sandbox-testing.md#7-windows-arm64-startup-performance)
-
 快照耗时从节点网络命名空间内发出 API 请求计至收到完整响应。2026-12-08 的 QCOW2 数据为三轮无卷测试的中位数，2026-12-09 的 OverlayBD 数据来自挂载一个 64 MiB NTFS 卷的单次测试。OverlayBD 的同 ID 恢复请求在 AgentENV 服务重启后发出，计时从恢复请求开始。
 
 | 操作 | QCOW2 三轮中位数（秒） | OverlayBD 单次（秒） |
@@ -266,6 +257,8 @@ StratoVirt 侧使用验收所用的 2.6.0 `dev` 构建，提交为 `bc613bdeeda5
 | 从已发布磁盘快照冷启动 | 92.96 | 31.546 |
 
 从 QCOW2 内存快照创建实例时，磁盘复制和写回耗时的中位数为 67.92 秒。快照发布耗时包含仓库提交，以及源实例恢复运行或冷启动。 [QCOW2 复测口径](sandbox-testing.md#10-windows-arm64-snapshot-performance-retest) [OverlayBD 测试口径](sandbox-testing.md#11-windows-overlaybd-system-disk-snapshot-validation)
+
+常规冷启动的分段耗时见测试记录。 [单机启动到桌面](sandbox-testing.md#7-windows-arm64-startup-performance) · [节点 API 创建实例](sandbox-testing.md#8-windows-arm64-phase-1-api-validation) · [SDK 创建与来宾就绪](sandbox-testing.md#9-windows-arm64-platform-integration)
 
 ### 手动验证 Windows 沙箱
 

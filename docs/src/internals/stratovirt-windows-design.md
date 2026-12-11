@@ -244,7 +244,12 @@ StratoVirt 侧使用验收所用的 2.6.0 `dev` 构建，提交为 `bc613bdeeda5
 
 ### 实测耗时
 
-快照耗时从节点网络命名空间内发出 API 请求计至收到完整响应。2026-12-08 的 QCOW2 数据为三轮无卷测试的中位数，2026-12-09 的 OverlayBD 数据来自挂载一个 64 MiB NTFS 卷的单次测试。OverlayBD 的同 ID 恢复请求在 AgentENV 服务重启后发出，计时从恢复请求开始。
+两组测试都在鲲鹏 920-7260 节点上运行，宿主为 openEuler 24.03 LTS SP3（AArch64 KVM），VMM 为 StratoVirt 2.6.0（`bc613bde`）。Windows 11 Pro ARM64 `26300.9457` 使用 8 vCPU、8192 MiB 内存和 200 GiB 逻辑系统盘，快照仓库使用本地 POSIX FS。 [节点与模板配置示例](#验证配置)
+
+- **QCOW2（2026-12-08）**。原生 debug 版 AgentENV 配合 release 版 StratoVirt，在同一源沙箱上串行测三轮，取中位数。附加持久卷数量为 0，捕获目录与仓库位于同一文件系统，宿主沿用正常的文件系统缓存。
+- **OverlayBD（2026-12-09）**。从已发布的 OverlayBD 模板创建源沙箱，系统盘由 ublk 挂载本机磁盘层，另挂一个 64 MiB NTFS 卷。表中为使用分层捕获与恢复路径（`ac2f7d9`）的单次实测值。同 ID 恢复在节点 API 重启完成后发起。
+
+各项耗时从节点网络命名空间内发出相应 HTTP 请求计至收到完整响应。
 
 | 操作 | QCOW2 三轮中位数（秒） | OverlayBD 单次（秒） |
 | --- | ---: | ---: |
@@ -259,6 +264,68 @@ StratoVirt 侧使用验收所用的 2.6.0 `dev` 构建，提交为 `bc613bdeeda5
 从 QCOW2 内存快照创建实例时，磁盘复制和写回耗时的中位数为 67.92 秒。快照发布耗时包含仓库提交，以及源实例恢复运行或冷启动。 [QCOW2 复测口径](sandbox-testing.md#10-windows-arm64-snapshot-performance-retest) [OverlayBD 测试口径](sandbox-testing.md#11-windows-overlaybd-system-disk-snapshot-validation)
 
 常规冷启动的分段耗时见测试记录。 [单机启动到桌面](sandbox-testing.md#7-windows-arm64-startup-performance) · [节点 API 创建实例](sandbox-testing.md#8-windows-arm64-phase-1-api-validation) · [SDK 创建与来宾就绪](sandbox-testing.md#9-windows-arm64-platform-integration)
+
+#### 验证配置
+
+以下是按测试记录整理的复现示例。节点用 `server --config /path/to/config.toml` 加载配置，两个模板登记在同一文件的 `[stratovirt.templates.<ID>]` 下。可在已有测试配置中更新同名项，模板名、卷名和绝对路径按部署替换。示例将 Windows 捕获目录与快照仓库放在 `home_path` 所在的同一文件系统，重启节点 API 时复用这份配置和状态目录。
+
+```toml
+home_path = "/srv/aenv-winbench"
+runtime_path = "/run/aenv-winbench"
+virtualization_mode = "kvm"
+
+[snapshot]
+repository_backend = "posix_fs"
+
+[backend.posix_fs]
+snapshot_store = "$AENV_HOME/snapshot-store"
+
+[ublk]
+daemon_binary_path = "/var/lib/aenv/ublk/uvm-ublk-daemon"
+
+[stratovirt]
+binary = "/opt/stratovirt/stratovirt"
+
+[stratovirt.templates.windows-qcow2]
+disk_format = "qcow2"
+disk = "/srv/windows/windows.qcow2"
+firmware = "/srv/windows/AAVMF_CODE.no-secboot.fd"
+uefi_vars = "/srv/windows/uefi-vars.raw"
+cpus = 8
+memory_mib = 8192
+envd_version = "0.4.0"
+
+[stratovirt.templates.windows-overlaybd]
+disk_format = "overlaybd"
+disk = "/srv/windows/windows-root/image.json"
+firmware = "/srv/windows/AAVMF_CODE.no-secboot.fd"
+uefi_vars = "/srv/windows/uefi-vars.raw"
+cpus = 8
+memory_mib = 8192
+envd_version = "0.4.0"
+```
+
+模板内预装 ARM64 `viostor`、`NetKVM` 和 Windows envd。两份示例模板基于同一份已关机的 Windows 系统盘，使用与该安装配套的 UEFI 变量盘。200 GiB 是源镜像的逻辑容量，由 AgentENV 在读取模板时取得。OverlayBD 模板的 `disk` 指向 `server windows-overlaybd` 生成的 `image.json`，其中的只读基层配置如下。 [系统盘打包](../deployment/stratovirt-windows.md#overlaybd-and-ntfs-volumes)
+
+```json
+{"lowers": [{"file": "/srv/windows/windows-root/base.commit"}]}
+```
+
+额外卷在创建源沙箱时通过 API 挂载。下面的源沙箱示例都将存活时间设为 3600 秒。
+
+- **QCOW2**。向 `POST /v2/sandboxes` 提交 `{"templateID":"windows-qcow2","timeout":3600,"autoPause":false}`。
+- **OverlayBD**。向 `POST /templates/windows/import` 提交 `{"sourceTemplateID":"windows-overlaybd","alias":"windows-overlaybd-published"}` 发布模板。向 `POST /volumes/windows` 提交 `{"name":"win-bench-data","mode":"exclusive","sizeMB":64}` 创建 NTFS 卷。随后用以下请求体调用 `POST /v2/sandboxes`。
+
+```json
+{
+  "templateID": "windows-overlaybd-published",
+  "timeout": 3600,
+  "autoPause": false,
+  "volumeMounts": [{"name": "win-bench-data", "path": "/data"}]
+}
+```
+
+从已发布的内存或停机磁盘快照创建实例时，使用返回的 `snapshotID` 作为 `templateID`，省略 `volumeMounts`，由快照恢复捕获时的卷布局。
 
 ### 手动验证 Windows 沙箱
 
